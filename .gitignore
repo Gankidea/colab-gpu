@@ -1,0 +1,30 @@
+# Generated media and renders
+*.mp4
+*.mov
+*.webm
+*.gif
+*.wav
+*.mp3
+*.m4a
+*.png
+renders/
+out/
+work/
+smoke-out/
+
+# Python, Node and OS clutter
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Secrets never belong here, and neither does a saved get_runtime result
+.env
+.env.*
+*.pem
+*.key
+rt.json
+runtime.json
+application_default_credentials.json
