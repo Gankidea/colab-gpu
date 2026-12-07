@@ -29,6 +29,30 @@ from pathlib import Path
 NVIDIA_ICD = '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}'
 
 
+def _validate_job_name(root, name):
+    """Ensure a job name stays a single relative child directory under `root`."""
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+        raise SystemExit("invalid job name: %r" % (name,))
+    resolved_root = root.resolve()
+    resolved_job = (resolved_root / name).resolve()
+    if resolved_job.parent != resolved_root:
+        raise SystemExit("invalid job name: %r" % (name,))
+    return name
+
+
+def _validate_extra_env(extra_env):
+    """Validate `--env NAME=VALUE` pairs before launching the child process."""
+    parsed = []
+    for pair in extra_env:
+        if "=" not in pair:
+            raise SystemExit("invalid --env value (expected NAME=VALUE): %s" % pair)
+        name, _, value = pair.partition("=")
+        if not name or "\0" in name or "\0" in value:
+            raise SystemExit("invalid --env value (expected NAME=VALUE): %s" % pair)
+        parsed.append((name, value))
+    return parsed
+
+
 def alive(group):
     """Is any process of the job still running? A process that has ended can linger in /proc as a zombie ("Z")."""
     for stat in Path("/proc").glob("[0-9]*/stat"):
@@ -74,10 +98,14 @@ def tail(job, size=1500):
 def start(job, command, extra_env, nvidia_gl):
     if state(job) != "not started":
         return
-    job.mkdir(parents=True)                               # the claim: a repeated start finds the folder and stops here
+    env_pairs = _validate_extra_env(extra_env)
+    job.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        job.mkdir(exist_ok=False)                           # atomic claim: a concurrent start fails here instead of overwriting
+    except FileExistsError:
+        return
     env = dict(os.environ)
-    for pair in extra_env:
-        name, _, value = pair.partition("=")
+    for name, value in env_pairs:
         env[name] = value
     if nvidia_gl:
         icd = (job / "nvidia_icd.json").resolve()
@@ -86,9 +114,10 @@ def start(job, command, extra_env, nvidia_gl):
         env["LD_LIBRARY_PATH"] = ":".join(p for p in ("/usr/lib64-nvidia", env.get("LD_LIBRARY_PATH", "")) if p)
     (job / "cmd").write_text(" ".join(command) + "\n")
     run = 'eval "$1"' if len(command) == 1 else '"$@"'
-    subprocess.Popen(["bash", "-c", 'echo $$ > "$0/pid"; ' + run + '; echo $? > "$0/exit"', str(job.resolve())] + command,
-                     env=env, stdin=subprocess.DEVNULL, stdout=open(job / "log", "ab"), stderr=subprocess.STDOUT,
-                     start_new_session=True)
+    with open(job / "log", "ab") as log_file:
+        subprocess.Popen(["bash", "-c", 'echo $$ > "$0/pid"; ' + run + '; echo $? > "$0/exit"', str(job.resolve())] + command,
+                         env=env, stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                         start_new_session=True)
     for _ in range(40):                                   # the job writes its own process id; give it a moment
         if (job / "pid").exists() and (job / "pid").read_text().strip():
             break
@@ -98,7 +127,10 @@ def start(job, command, extra_env, nvidia_gl):
 def stop(job):
     if not state(job).startswith("running"):
         return
-    group = int((job / "pid").read_text().strip())
+    try:
+        group = int((job / "pid").read_text().strip())
+    except (ValueError, OSError):
+        return
     for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
         try:
             os.killpg(group, sig)
@@ -137,8 +169,12 @@ def main(argv=None):
         if not names:
             print("no jobs in " + str(root))
         return 0
+    _validate_job_name(root, args.name)
     job = root / args.name
+    if args.cmd in ("start", "stop") and not sys.platform.startswith("linux"):
+        raise SystemExit("colab_job.py start/stop requires Linux (Colab runtime)")
     if args.cmd == "start":
+        _validate_extra_env(args.env)
         if not command and state(job) == "not started":
             ap.error("give the job's command after --, for example: start render -- python render.py")
         start(job, command, args.env, args.nvidia_gl)

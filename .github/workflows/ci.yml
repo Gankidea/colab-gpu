@@ -28,3 +28,5 @@ jobs:
         run: python tests/test_colab_mcp_bridge.py
       - name: Test the job script (runs on Linux, skipped elsewhere)
         run: python tests/test_colab_job.py
+      - name: Test the cross-harness skill installer
+        run: python tests/test_install_skill.py

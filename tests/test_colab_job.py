@@ -180,6 +180,51 @@ class Tests(unittest.TestCase):
         self.assertTrue(self.until(lambda: "ended with exit code 0" in self.job("--jobs", "elsewhere", "status", "a")))
         self.assertFalse((self.tmp / "jobs").exists())
 
+    def test_stop_ignores_corrupt_pid_file(self):
+        job = self.tmp / "jobs" / "corrupt"
+        job.mkdir(parents=True)
+        (job / "pid").write_text("not-a-number\n")
+        out = self.job("stop", "corrupt")
+        self.assertIn("corrupt:", out)
+
+
+class TestValidation(unittest.TestCase):
+    """Cross-platform validation tests for colab_job.py security and input checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(Path(SCRIPT).parent))
+        sys.dont_write_bytecode = True
+        import colab_job
+        cls.colab_job = colab_job
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+
+    def test_job_name_rejects_traversal_and_separators(self):
+        root = self.tmp / "jobs"
+        root.mkdir()
+        for bad in ("", ".", "..", "../escape", "a/b", "a\\b", "bad\x00name"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.colab_job._validate_job_name(root, bad)
+        for good in ("render_v1", "my shot v1", "job-2026"):
+            with self.subTest(good=good):
+                self.assertEqual(self.colab_job._validate_job_name(root, good), good)
+
+    def test_extra_env_validation_rejects_malformed_entries(self):
+        for bad in ("NOEQUALS", "=value", "BAD\x00KEY=1", "KEY=val\x00ue"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.colab_job._validate_extra_env([bad])
+        self.assertEqual(self.colab_job._validate_extra_env(["SHOT=12", "EMPTY=", "EXPR=a=b"]),
+                         [("SHOT", "12"), ("EMPTY", ""), ("EXPR", "a=b")])
+
+    def test_cli_rejects_traversal_job_name(self):
+        r = subprocess.run([sys.executable, "-B", SCRIPT, "start", "../evil", "--", "true"],
+                           cwd=str(self.tmp), capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("invalid job name", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

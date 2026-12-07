@@ -6,7 +6,7 @@ PUT /api/contents/<path>, base64 bodies, piece numbers 1, 2, ... then -1, and fo
 These tests prove the helper's logic, including the failures a live runtime rarely shows on demand: dropped
 connections, an expiring token, a file that changes during a download. Run: python tests/test_colab_files.py
 """
-import base64, contextlib, io, json, os, re, shutil, socketserver, sys, tempfile, threading, time, unittest, urllib.parse
+import base64, contextlib, io, json, os, re, shutil, socketserver, sys, tempfile, threading, time, types, unittest, urllib.error, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -648,6 +648,39 @@ class Tests(unittest.TestCase):
         with patch.dict(os.environ, {"COLAB_URL": self.url, "COLAB_TOKEN": "tok"}), contextlib.redirect_stdout(out):
             self.assertEqual(colab_files.main(["ls", ""]), 0)
         self.assertIn("content", out.getvalue())
+
+    def test_local_non_http_schemes_are_rejected(self):
+        for bad in ("file://localhost/etc/passwd", "ftp://localhost/x", "http://example.com"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                colab_files.Runtime(bad, "t")
+
+    def test_sync_blocks_symlink_escaping_destination(self):
+        outside = self.tmp / "outside.png"
+        outside.write_bytes(b"keep-me")
+        dst = self.tmp / "out"
+        dst.mkdir()
+        try:
+            (dst / "ok.png").symlink_to(outside)
+        except OSError:
+            self.skipTest("symlink creation not permitted here")
+        self.srv.add("content/out/ok.png", b"overwritten")
+        code, text = self.cli("sync", "content/out", str(dst))
+        self.assertEqual(code, 1)
+        self.assertIn("symlink", text)
+        self.assertEqual(outside.read_bytes(), b"keep-me")
+
+    def test_http_401_triggers_expired_exit_code(self):
+        rt = colab_files.Runtime(self.url, "secret-proxy-tok")
+        err_401 = urllib.error.HTTPError(self.url + "/api/contents/content?secret-proxy-tok", 401, "Unauthorized", {}, io.BytesIO(b""))
+        self.addCleanup(err_401.close)
+        out, err = io.StringIO(), io.StringIO()
+        args = types.SimpleNamespace(cmd="ls", remote="content", runtime=None)
+        with patch.object(rt, "listing", side_effect=err_401), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = colab_files.run(rt, args)
+        self.assertEqual(code, colab_files.EXPIRED_EXIT)
+        self.assertIn("the token has expired", err.getvalue())
+        self.assertNotIn("secret-proxy-tok", err.getvalue())
 
 
 if __name__ == "__main__":

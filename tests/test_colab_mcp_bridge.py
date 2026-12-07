@@ -17,6 +17,7 @@ SAVED = {"type": "authorized_user", "client_id": "client-id", "client_secret": "
 
 class Service(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128
 
     def reset(self):
         self.valid, self.token_calls, self.lifetime = set(), 0, 3600
@@ -235,7 +236,8 @@ class Tests(unittest.TestCase):
 
     def env(self, **over):
         e = {k: v for k, v in os.environ.items() if k not in ("COLAB_QUOTA_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "CLOUDSDK_CONFIG")}
-        e.update(COLAB_MCP_URL=self.url + "/mcp", COLAB_TOKEN_URL=self.url + "/token", GOOGLE_APPLICATION_CREDENTIALS=str(self.saved))
+        e.update(COLAB_MCP_URL=self.url + "/mcp", COLAB_TOKEN_URL=self.url + "/token", GOOGLE_APPLICATION_CREDENTIALS=str(self.saved),
+                 NO_PROXY="*", no_proxy="*")
         e.update(over)
         return e
 
@@ -450,10 +452,11 @@ class Tests(unittest.TestCase):
 
     def test_the_addresses_cannot_be_pointed_at_another_machine(self):
         for setting in ("COLAB_MCP_URL", "COLAB_TOKEN_URL"):
-            with self.subTest(setting=setting):
-                code, out, err = self.run_once("--project", "p", **{setting: "https://example.com/mcp"})
-                self.assertEqual(code, 1)
-                self.assertIn("not on this machine", err)
+            for bad in ("https://example.com/mcp", "file://localhost/etc/passwd", "ftp://localhost/x"):
+                with self.subTest(setting=setting, bad=bad):
+                    code, out, err = self.run_once("--project", "p", **{setting: bad})
+                    self.assertEqual(code, 1)
+                    self.assertIn("not on this machine", err)
         self.assertEqual(self.srv.token_calls, 0)
 
     def test_no_redirect_is_followed(self):
@@ -486,6 +489,17 @@ class Tests(unittest.TestCase):
             printed += out + err2
         for secret in secrets:
             self.assertNotIn(secret, printed)
+
+    def test_scrub_redacts_url_encoded_secrets(self):
+        sys.path.insert(0, str(Path(BRIDGE).parent))
+        sys.dont_write_bytecode = True
+        self.addCleanup(sys.path.remove, str(Path(BRIDGE).parent))
+        import colab_mcp_bridge as bridge
+        secret = "tok/with+special=chars"
+        bridge.remember_secret(secret)
+        encoded = urllib.parse.quote(secret, safe="")
+        self.assertNotIn(secret, bridge.scrub("raw=%s enc=%s" % (secret, encoded)))
+        self.assertNotIn(encoded, bridge.scrub("raw=%s enc=%s" % (secret, encoded)))
 
     # refusals and failures reach the client as answers it can read
 

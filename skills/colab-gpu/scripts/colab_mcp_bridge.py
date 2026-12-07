@@ -38,6 +38,7 @@ LOGIN = ('gcloud auth application-default login "--scopes=openid,https://www.goo
          'https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"')
 SAVE_PROJECT = "gcloud auth application-default set-quota-project YOUR_PROJECT_ID"
 HIDDEN = []                        # every secret this run has held, so that none can appear in anything it prints
+HIDDEN_LOCK = threading.Lock()
 
 
 class SetupError(Exception):
@@ -48,10 +49,22 @@ class RenewFailed(Exception):
     """Google could not be reached to renew the token, or was too busy. Worth another try later."""
 
 
+def remember_secret(*secrets):
+    with HIDDEN_LOCK:
+        for secret in secrets:
+            if secret and secret not in HIDDEN:
+                HIDDEN.append(secret)
+
+
 def scrub(text):
-    for secret in list(HIDDEN):
+    with HIDDEN_LOCK:
+        secrets = list(HIDDEN)
+    for secret in secrets:
         if secret:
             text = text.replace(secret, "<hidden>")
+            encoded = urllib.parse.quote(secret, safe="")
+            if encoded and encoded != secret:
+                text = text.replace(encoded, "<hidden>")
     return text
 
 
@@ -61,12 +74,13 @@ def log(text):
 
 
 def address(setting, google):
-    """Google's address. The setting exists for the tests and may only name an address on this machine."""
+    """Google's address. The setting exists for the tests and may only name an http(s) address on this machine."""
     url = os.environ.get(setting)
     if not url:
         return google
-    if urllib.parse.urlsplit(url).hostname not in ("127.0.0.1", "localhost", "::1"):
-        raise SetupError("%s is set to an address that is not on this machine. It exists for tests only: unset it." % setting)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise SetupError("%s is set to an address that is not on this machine (or not http/https). It exists for tests only: unset it." % setting)
     return url
 
 
@@ -111,7 +125,7 @@ class SignIn:
                 isinstance(saved.get(k), str) and saved.get(k) for k in wanted):
             raise SetupError("%s does not hold a personal Google sign-in made by gcloud. %s" % (self.path, again))
         self.saved = saved
-        HIDDEN.extend([saved["refresh_token"], saved["client_secret"]])
+        remember_secret(saved["refresh_token"], saved["client_secret"])
 
     @property
     def project(self):
@@ -137,7 +151,7 @@ class SignIn:
             raise RenewFailed("Google answered HTTP %d when asked to renew the sign-in" % e.code)
         except (OSError, ValueError, KeyError) as e:
             raise RenewFailed("could not renew the sign-in with Google: %s" % e)
-        HIDDEN.append(token)
+        remember_secret(token)
         self.token, self.ends = token, time.time() + float(got.get("expires_in", 3600))
 
     def get(self, rejected=None):

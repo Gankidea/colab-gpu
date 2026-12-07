@@ -1,20 +1,32 @@
 # colab-gpu
 
-An [Agent Skill](https://agentskills.io) for coding agents: rent a Google Colab GPU from your own machine, run a long render on it, bring every frame home and shut it down.
+An [Agent Skill](https://agentskills.io) for coding agents across harnesses (Antigravity, Claude Code, Codex, Cursor, Windsurf, Gemini CLI): run heavy GPU workloads (ML training, LLM inference/LoRA, rendering, and batch jobs) on Google Colab through either **Google's hosted Colab MCP** or the **official browser `googlecolab/colab-mcp`**.
 
-The master copy of your project stays on your machine. The agent uploads what the job needs to a rented Colab machine, which Colab calls a *runtime*, and you pay for that machine in Colab credits, called *compute units*, for as long as it exists. The skill is the procedure for the parts that go wrong: stronger GPUs being refused, OpenGL quietly drawing on the CPU, calls cut off after a few minutes, a file token that lasts about an hour, and a runtime left running.
+The master copy of your project stays on your machine (or Google Drive in browser mode). The agent uploads what the job needs to a rented Colab machine, which Colab calls a *runtime*, and you pay for that machine in Colab credits, called *compute units*, for as long as it exists. The skill encodes the guardrails for the parts that go wrong: stronger GPUs being refused or silently falling back to CPU, OpenGL quietly drawing on the CPU, calls cut off after a few minutes, a file token that lasts about an hour, browser AdBlock/WebSocket hangs, and a runtime left running.
 
-It was written for film work with [make-the-film](https://github.com/JamesDimachkie/make-the-film). Other long GPU jobs can follow the same steps.
+It started with film work for [make-the-film](https://github.com/JamesDimachkie/make-the-film), and now supports general CUDA/ML workloads and both Colab MCP backends.
 
 ## Install
 
-In a terminal with Node.js:
+Use the bundled cross-harness installer (Python 3.7+, standard library only):
+
+```bash
+python3 skills/colab-gpu/scripts/install_skill.py --targets auto
+```
+
+Or target specific harnesses (`agents`, `gemini`, `claude`, `codex`, `cursor`, `windsurf`, or `all`):
+
+```bash
+python3 skills/colab-gpu/scripts/install_skill.py --targets agents,gemini,claude,codex --mode symlink
+```
+
+Or with Node.js:
 
 ```bash
 npx skills add JamesDimachkie/colab-gpu
 ```
 
-Or copy the whole [skills/colab-gpu](skills/colab-gpu) folder into your agent's skills directory (`~/.claude/skills/colab-gpu`, `~/.agents/skills/colab-gpu`, or `.agents/skills/colab-gpu` inside a project). Then start a new agent session and ask it which skills it has.
+Or copy [skills/colab-gpu](skills/colab-gpu) into your agent's skills directory (`~/.agents/skills/colab-gpu`, `~/.gemini/config/skills/colab-gpu`, `~/.claude/skills/colab-gpu`, `~/.codex/skills/colab-gpu`, or `.agents/skills/colab-gpu` inside a project). Then start a new agent session and ask it which skills it has.
 
 ## Before you start
 
@@ -76,7 +88,7 @@ What Google's server insists on, each seen on 4 Dec 2026:
 
 The helper was tested with Claude Code. Google's own guides, [Set up authentication for MCP servers](https://docs.cloud.google.com/mcp/set-up-authentication-mcp-servers) and [Configure MCP in an AI application](https://docs.cloud.google.com/mcp/configure-mcp-ai-application), describe other routes, which were not tested here.
 
-A different server, [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp), connects an agent to a notebook that is open in your browser. Its tools are different and this skill does not cover it.
+A second official route, [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp), connects an agent directly to a Colab notebook open in your browser via `uvx` without requiring a Google Cloud project. This skill now supports **both** modes (`SKILL.md` Step 0 and `REFERENCE.md`, "Browser MCP mode" / "Harness setup"). See [docs/connect.md](docs/connect.md) for setup details for both routes.
 
 ## What was tested
 

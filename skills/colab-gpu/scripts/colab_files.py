@@ -30,7 +30,7 @@ Exit codes: 0 done. 1 something failed. 2 the command line was wrong. 3 the toke
 
 Python 3.7 or newer, standard library only. Tested on Python 3.12.
 """
-import argparse, base64, concurrent.futures as cf, datetime, http.client, json, os, re, ssl, sys, tempfile, threading, time
+import argparse, base64, concurrent.futures as cf, datetime, http.client, json, os, re, ssl, stat, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -97,11 +97,22 @@ def _unfinished(name):
 class Runtime:
     def __init__(self, url, token):
         u = urllib.parse.urlsplit(url)
-        if u.scheme != "https" and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        is_local = u.hostname in ("127.0.0.1", "localhost", "::1")
+        if u.scheme != "https" and not (is_local and u.scheme == "http"):
             raise SystemExit("the runtime's address must start with https://")
         self.url = url.rstrip("/")
+        self.token = token
         self.headers = {"X-Colab-Runtime-Proxy-Token": token}
         self.opener = urllib.request.build_opener(_SameAddressOnly)
+
+    def scrub(self, text):
+        text = str(text)
+        if self.token:
+            text = text.replace(self.token, "<hidden>")
+            encoded = urllib.parse.quote(self.token, safe="")
+            if encoded and encoded != self.token:
+                text = text.replace(encoded, "<hidden>")
+        return text
 
     def _open(self, path, *, method="GET", body=None, timeout=300, query="", headers=None):
         url = "%s/%s%s" % (self.url, urllib.parse.quote(path.strip("/")), query)
@@ -240,6 +251,7 @@ class Runtime:
         """Copy the files of a remote folder to this machine. Returns counts and the list of failures."""
         local_dir = Path(local_dir)
         local_dir.mkdir(parents=True, exist_ok=True)
+        local_root = local_dir.resolve()
         folds = _one_name_per_case(local_dir)
         todo, failed, names, kept = [], [], {}, 0
 
@@ -248,11 +260,17 @@ class Runtime:
             name, key = rpath.rsplit("/", 1)[-1], (str(dst).casefold() if folds else str(dst))
             if not _usable(name):
                 failed.append((rpath, "its name cannot be used on this machine"))
-            elif key in names:
-                failed.append((rpath, "differs from %s only by upper and lower case, which this disk cannot hold" % names[key]))
+            elif dst.is_symlink():
+                failed.append((rpath, "target path is a symlink escaping or shadowing destination"))
             else:
-                names[key] = rpath
-                return True
+                candidate = dst.parent.resolve() / name
+                if local_root not in candidate.parents and candidate != local_root:
+                    failed.append((rpath, "target path escapes local destination"))
+                elif key in names:
+                    failed.append((rpath, "differs from %s only by upper and lower case, which this disk cannot hold" % names[key]))
+                else:
+                    names[key] = rpath
+                    return True
             return False
 
         def walk(rdir, ldir, top=False):
@@ -293,15 +311,17 @@ class Runtime:
                 return 1
             except urllib.error.HTTPError as e:
                 e.close()
-                if e.code == 404:
+                if e.code == 401 or (e.code in (403, 404) and self.token_expired()):
                     with lock:
-                        if not expired.is_set() and self.token_expired():
+                        if not expired.is_set() and (e.code == 401 or self.token_expired()):
                             expired.set()
                     if expired.is_set():
                         return 0
-                failed.append((rpath, "no longer on the runtime" if e.code == 404 else "HTTP %d" % e.code))
+                with lock:
+                    failed.append((rpath, "no longer on the runtime" if e.code == 404 else "HTTP %d" % e.code))
             except Exception as e:                           # one bad file must not stop the rest
-                failed.append((rpath, str(e)))
+                with lock:
+                    failed.append((rpath, self.scrub(e)))
             return 0
 
         with cf.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -386,7 +406,14 @@ def connect(args):
         return from_sign_in(args.runtime, args.project), lambda: from_sign_in(args.runtime, args.project)
     url, token = os.environ.get("COLAB_URL"), os.environ.get("COLAB_TOKEN")
     if args.from_file:
-        raw = Path(args.from_file).read_bytes()
+        from_path = Path(args.from_file)
+        if os.name == "posix":
+            try:
+                if stat.S_IMODE(from_path.stat().st_mode) & 0o077:
+                    print("note: %s is readable by group/others; run chmod 600 and delete it when done" % args.from_file, file=sys.stderr)
+            except OSError:
+                pass
+        raw = from_path.read_bytes()
         text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
         info = _connection_info(json.loads(text))
         if not info:
@@ -450,25 +477,25 @@ def run(rt, args):
                 return EXPIRED_EXIT
             return 1 if r["failed"] else 0
     except urllib.error.HTTPError as e:
-        where = urllib.parse.unquote(e.url.split("?")[0])
+        where = rt.scrub(urllib.parse.unquote(e.url.split("?")[0]))
+        if e.code == 401 or (e.code in (403, 404) and rt.token_expired()):
+            if not renewable:
+                print("HTTP %d on %s; %s" % (e.code, where, EXPIRED), file=sys.stderr)
+            return EXPIRED_EXIT
         if e.code == 404:
-            if rt.token_expired():
-                if not renewable:
-                    print("HTTP 404 on %s; %s" % (where, EXPIRED), file=sys.stderr)
-                return EXPIRED_EXIT
             print("not found on the runtime: " + where, file=sys.stderr)
             return 1
-        print("HTTP %d on %s: %s" % (e.code, where, e.reason), file=sys.stderr)
+        print("HTTP %d on %s: %s" % (e.code, where, rt.scrub(e.reason)), file=sys.stderr)
         return 1
     except urllib.error.URLError as e:
-        print("could not reach the runtime at %s: %s" % (urllib.parse.urlsplit(rt.url).hostname, e.reason), file=sys.stderr)
+        print("could not reach the runtime at %s: %s" % (urllib.parse.urlsplit(rt.url).hostname, rt.scrub(e.reason)), file=sys.stderr)
         if isinstance(e.reason, ssl.SSLError):
             print("A TLS error on every command means that something on this network answers in place of the runtime, such as a "
                   "web filter that blocks its address. Allowing that address is the person's decision: tell them, and do not "
                   "work around the filter.", file=sys.stderr)
         return 1
     except IOError as e:
-        print(str(e), file=sys.stderr)
+        print(rt.scrub(e), file=sys.stderr)
         return 1
     return 0
 

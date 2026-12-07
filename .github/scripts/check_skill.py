@@ -20,11 +20,13 @@ REQUIRED_FILES = [
     SKILL_DIR / "scripts" / "smoke_render.py",
     SKILL_DIR / "scripts" / "colab_job.py",
     SKILL_DIR / "scripts" / "colab_mcp_bridge.py",
+    SKILL_DIR / "scripts" / "install_skill.py",
     ROOT / "docs" / "live-runs.md",
     ROOT / "docs" / "connect.md",
     ROOT / "tests" / "test_colab_mcp_bridge.py",
     ROOT / "tests" / "test_colab_job.py",
     ROOT / "tests" / "test_colab_files.py",
+    ROOT / "tests" / "test_install_skill.py",
 ]
 
 TEXT_EXTS = {".md", ".py", ".yml", ".yaml", ".json", ".txt"}

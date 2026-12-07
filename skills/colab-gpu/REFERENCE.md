@@ -21,7 +21,49 @@ delete_runtime  {"name": "runtimes/r-…"}
 - The results of `create_runtime`, `get_runtime` and `list_runtimes` carry a token inside `connectionInfo`. Copy names from them into your notes, never the whole result.
 - `execute_code` takes exactly one target, `session` or `runtime`. It returns `stdout`, `stderr`, the last expression as `result`, any `executionError`, and `outputTruncated` when the output was cut. It returns text only, so write pictures to disk and fetch them as files.
 
-A different server, `github.com/googlecolab/colab-mcp`, connects an agent to a notebook open in the person's browser. Its tools are different and this skill does not cover it.
+A different official server, `github.com/googlecolab/colab-mcp`, connects an agent to a notebook open in the person's browser. See `Browser MCP mode` and `Harness setup` below when your harness exposes `open_colab_browser_connection` instead of `create_runtime`.
+
+## Browser MCP mode
+
+`googlecolab/colab-mcp` bridges a local MCP client (via `uvx git+https://github.com/googlecolab/colab-mcp`) to a Google Colab tab running in the person's browser. Observed behaviour and guardrails (7 Dec 2026):
+
+- **Tools**: starts with `open_colab_browser_connection`; once connected, unlocks `get_cells`, `add_code_cell`, `add_text_cell`, `update_cell`, `delete_cell`, `move_cell`, and `run_code_cell`.
+- **Session binding**: `open_colab_browser_connection` opens and binds a fresh `/v2/external/notebooks/empty.ipynb` tab (default `cpu` image) in the system default browser. Do **not** call `open_colab_browser_connection` again while notebook tools are active, or you will spawn extra tabs and split sessions; only re-open if notebook tools fail with `Unknown tool`.
+- **Account selection**: the MCP server cannot switch Google accounts. Ask the person to confirm the active browser profile is signed into the intended Google/Colab Pro account before connecting.
+- **Verify hardware, never assume**: changing runtime type in the browser UI can leave the backend on `cpu` (`COLAB_IMAGE_TYPE=cpu`, `COLAB_GPU=""`, 2 CPUs, 12 GiB RAM) or silently fall back when an accelerator is out of capacity. Always run a quick check (`COLAB_IMAGE_TYPE`, `COLAB_GPU`, `nproc`, `free -h`, `nvidia-smi`). If it stays CPU, tell the person to run **Runtime -> Disconnect and delete runtime**, re-select the GPU, click **Save**, and reconnect.
+- **Connection hangs & 3-minute timeouts**: if `run_code_cell` times out after 3 minutes or Colab stays stuck on `"Connecting..."`, check in order:
+  1. AdBlock / uBlock / strict browser Tracking Prevention blocking `*.googleusercontent.com` third-party cookies or sandbox traffic;
+  2. Proxy/VPN rules failing to tunnel WebSockets (`wss://`);
+  3. Excess concurrent Colab sessions (close spare tabs and terminate leftovers in **Runtime -> Manage sessions**).
+- **Single-notebook & quota discipline**: keep **one** primary Colab notebook per workflow and switch hardware in place (CPU for setup/debug -> T4 for standard runs -> L4/A100 for larger models) instead of maintaining separate per-GPU notebooks. Persist code, checkpoints, and outputs to Google Drive (`from google.colab import drive; drive.mount('/content/drive')`), keep each `run_code_cell` under ~60s by launching long jobs detached via `colab_job.py`, and disconnect/delete the runtime when done.
+
+## Harness setup
+
+Use `scripts/install_skill.py` (Python 3.7+, standard library only) to install `colab-gpu` globally across agent harnesses on this machine:
+
+```bash
+python3 <skill>/scripts/install_skill.py --targets auto
+python3 <skill>/scripts/install_skill.py --status
+```
+
+Supported `--targets` values: `agents` (`~/.agents/skills`), `gemini` (`~/.gemini/config/skills`), `claude` (`~/.claude/skills`), `codex` (`~/.codex/skills`), `cursor` (`~/.cursor/skills`), `windsurf` (`~/.codeium/windsurf/skills`), `auto`, or `all`. On Windows use `python` instead of `python3`.
+
+Choose one MCP backend (or keep both configured under distinct names):
+
+- **Route A — Browser Notebook MCP (`googlecolab/colab-mcp`)**: zero GCP project setup; works with free or Pro Colab signed into a Chromium browser. Configure in your client's `mcpServers`:
+  ```json
+  {
+    "mcpServers": {
+      "colab-mcp": {
+        "command": "uvx",
+        "args": ["git+https://github.com/googlecolab/colab-mcp"],
+        "timeout": 30000
+      }
+    }
+  }
+  ```
+  On macOS GUI clients where `PATH` may omit Homebrew or `~/.local/bin`, set `"command"` to the full path of `uvx` (e.g. `/opt/homebrew/bin/uvx`).
+- **Route B — Hosted Runtime MCP (`colab_mcp_bridge.py`)**: full headless lifecycle (`create_runtime`, `execute_code`, `colab_files.py`), requires `gcloud` ADC login and a Google Cloud project with `colaboratory.googleapis.com` enabled ([docs/connect.md](../../docs/connect.md)). Use the full `python3` / `python` path in GUI client configs.
 
 ## Accelerators
 

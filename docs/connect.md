@@ -1,5 +1,34 @@
 # Connecting your agent to Colab
 
+There are two official ways to connect an AI agent harness to Google Colab:
+
+1. **Route A — Hosted Colab MCP (`colab_mcp_bridge.py`)**: talks directly to `https://colaboratory.googleapis.com/mcp` using a `gcloud` sign-in and a Google Cloud project. Supports full headless runtime creation, deletion, and direct file transfer via `colab_files.py`.
+2. **Route B — Browser Notebook MCP (`googlecolab/colab-mcp`)**: bridges your local agent to a Colab tab open in Chrome or Edge using `uvx`. Requires no Google Cloud project or `gcloud` CLI.
+
+---
+
+## Route B: Browser Notebook MCP (`googlecolab/colab-mcp`)
+
+1. Install [`uv`](https://docs.astral.sh/uv/) (e.g. `brew install uv` on macOS or `pip install uv`).
+2. Add `colab-mcp` to your client's `mcpServers` config (on macOS GUI apps, prefer the full `uvx` path such as `/opt/homebrew/bin/uvx`):
+   ```json
+   {
+     "mcpServers": {
+       "colab-mcp": {
+         "command": "/opt/homebrew/bin/uvx",
+         "args": ["git+https://github.com/googlecolab/colab-mcp"],
+         "timeout": 30000
+       }
+     }
+   }
+   ```
+3. Sign into the intended Google account in Chrome or Edge (disable AdBlock / strict tracking prevention for `colab.research.google.com` and ensure your proxy tunnels WebSockets so runtime connection does not hang).
+4. Reload your agent client. Calling `open_colab_browser_connection` opens a bridged notebook tab and unlocks `get_cells`, `add_code_cell`, `update_cell`, and `run_code_cell`. Keep one active notebook tab and switch GPU/CPU in place.
+
+---
+
+## Route A: Hosted Colab MCP (`colab_mcp_bridge.py`)
+
 Google's hosted Colab MCP server needs a Google sign-in, and most agent clients cannot do that sign-in by themselves. `colab_mcp_bridge.py` does it for them. It comes with the skill, in its `scripts` folder. Your agent client starts the bridge as a local MCP server, and the bridge passes every message on to Google with your sign-in attached and kept fresh.
 
 "The skill's folder" below is the folder that holds `SKILL.md`: [skills/colab-gpu](../skills/colab-gpu) in this repository, or the place you installed it to, such as `~/.claude/skills/colab-gpu`.
