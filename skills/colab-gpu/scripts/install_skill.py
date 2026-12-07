@@ -2,8 +2,8 @@
 """Install or manage the colab-gpu skill across global agent harness directories.
 
 Supports Open Agents (~/.agents/skills), Antigravity / Gemini CLI (~/.gemini/config/skills),
-Claude Code (~/.claude/skills), Codex (~/.codex/skills), Cursor (~/.cursor/skills),
-and Windsurf (~/.codeium/windsurf/skills).
+Claude Code (~/.claude/skills), Codex (~/.codex/skills), DeepSeek Harness (~/.dsh/skills),
+WorkBuddy (~/.workbuddy/skills), Cursor (~/.cursor/skills), and Windsurf (~/.codeium/windsurf/skills).
 
 Python 3.7 or newer, standard library only.
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 
 SKILL_NAME = "colab-gpu"
 SKILL_SRC = Path(__file__).resolve().parents[1]
-HARNESS_ORDER = ("agents", "gemini", "claude", "codex", "cursor", "windsurf")
+HARNESS_ORDER = ("agents", "gemini", "claude", "codex", "dsh", "workbuddy", "cursor", "windsurf")
 
 
 def harness_roots(home: Path) -> dict[str, tuple[Path, Path]]:
@@ -27,6 +27,8 @@ def harness_roots(home: Path) -> dict[str, tuple[Path, Path]]:
         "gemini": (home / ".gemini" / "config", home / ".gemini" / "config" / "skills" / SKILL_NAME),
         "claude": (home / ".claude", home / ".claude" / "skills" / SKILL_NAME),
         "codex": (home / ".codex", home / ".codex" / "skills" / SKILL_NAME),
+        "dsh": (home / ".dsh", home / ".dsh" / "skills" / SKILL_NAME),
+        "workbuddy": (home / ".workbuddy", home / ".workbuddy" / "skills" / SKILL_NAME),
         "cursor": (home / ".cursor", home / ".cursor" / "skills" / SKILL_NAME),
         "windsurf": (home / ".codeium" / "windsurf", home / ".codeium" / "windsurf" / "skills" / SKILL_NAME),
     }

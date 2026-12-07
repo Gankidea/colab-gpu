@@ -32,11 +32,15 @@ class Tests(unittest.TestCase):
     def test_auto_installs_agents_and_detected_harnesses_only(self):
         (self.home / ".claude").mkdir()
         (self.home / ".gemini" / "config").mkdir(parents=True)
+        (self.home / ".dsh").mkdir()
+        (self.home / ".workbuddy").mkdir()
         r = self.run_cli("--targets", "auto", "--mode", "copy")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.home / ".agents" / "skills" / "colab-gpu" / "SKILL.md").is_file())
         self.assertTrue((self.home / ".claude" / "skills" / "colab-gpu" / "SKILL.md").is_file())
         self.assertTrue((self.home / ".gemini" / "config" / "skills" / "colab-gpu" / "SKILL.md").is_file())
+        self.assertTrue((self.home / ".dsh" / "skills" / "colab-gpu" / "SKILL.md").is_file())
+        self.assertTrue((self.home / ".workbuddy" / "skills" / "colab-gpu" / "SKILL.md").is_file())
         self.assertFalse((self.home / ".codex" / "skills" / "colab-gpu").exists())
         self.assertFalse((self.home / ".cursor" / "skills" / "colab-gpu").exists())
 
@@ -48,6 +52,8 @@ class Tests(unittest.TestCase):
             ".gemini/config/skills/colab-gpu/SKILL.md",
             ".claude/skills/colab-gpu/SKILL.md",
             ".codex/skills/colab-gpu/SKILL.md",
+            ".dsh/skills/colab-gpu/SKILL.md",
+            ".workbuddy/skills/colab-gpu/SKILL.md",
             ".cursor/skills/colab-gpu/SKILL.md",
             ".codeium/windsurf/skills/colab-gpu/SKILL.md",
         ):
@@ -58,6 +64,8 @@ class Tests(unittest.TestCase):
         un = self.run_cli("--targets", "all", "--uninstall")
         self.assertEqual(un.returncode, 0, un.stderr)
         self.assertFalse((self.home / ".codex" / "skills" / "colab-gpu").exists())
+        self.assertFalse((self.home / ".dsh" / "skills" / "colab-gpu").exists())
+        self.assertFalse((self.home / ".workbuddy" / "skills" / "colab-gpu").exists())
 
     def test_symlink_mode_idempotent_and_conflict_handling(self):
         r = self.run_cli("--targets", "agents", "--mode", "symlink")

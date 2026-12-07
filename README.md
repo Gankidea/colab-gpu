@@ -1,6 +1,6 @@
 # colab-gpu
 
-An [Agent Skill](https://agentskills.io) for coding agents across harnesses (Antigravity, Claude Code, Codex, Cursor, Windsurf, Gemini CLI): run heavy GPU workloads (ML training, LLM inference/LoRA, rendering, and batch jobs) on Google Colab through either **Google's hosted Colab MCP** or the **official browser `googlecolab/colab-mcp`**.
+An [Agent Skill](https://agentskills.io) for coding agents across harnesses (Antigravity, Claude Code, Codex, DeepSeek Harness, WorkBuddy, Cursor, Windsurf, Gemini CLI): run heavy GPU workloads (ML training, LLM inference/LoRA, rendering, and batch jobs) on Google Colab through either **Google's hosted Colab MCP** or the **official browser `googlecolab/colab-mcp`**.
 
 The master copy of your project stays on your machine (or Google Drive in browser mode). The agent uploads what the job needs to a rented Colab machine, which Colab calls a *runtime*, and you pay for that machine in Colab credits, called *compute units*, for as long as it exists. The skill encodes the guardrails for the parts that go wrong: stronger GPUs being refused or silently falling back to CPU, OpenGL quietly drawing on the CPU, calls cut off after a few minutes, a file token that lasts about an hour, browser AdBlock/WebSocket hangs, and a runtime left running.
 
@@ -14,10 +14,10 @@ Use the bundled cross-harness installer (Python 3.7+, standard library only):
 python3 skills/colab-gpu/scripts/install_skill.py --targets auto
 ```
 
-Or target specific harnesses (`agents`, `gemini`, `claude`, `codex`, `cursor`, `windsurf`, or `all`):
+Or target specific harnesses (`agents`, `gemini`, `claude`, `codex`, `dsh`, `workbuddy`, `cursor`, `windsurf`, or `all`):
 
 ```bash
-python3 skills/colab-gpu/scripts/install_skill.py --targets agents,gemini,claude,codex --mode symlink
+python3 skills/colab-gpu/scripts/install_skill.py --targets agents,gemini,claude,codex,dsh,workbuddy --mode symlink
 ```
 
 Or with Node.js:
@@ -26,7 +26,7 @@ Or with Node.js:
 npx skills add JamesDimachkie/colab-gpu
 ```
 
-Or copy [skills/colab-gpu](skills/colab-gpu) into your agent's skills directory (`~/.agents/skills/colab-gpu`, `~/.gemini/config/skills/colab-gpu`, `~/.claude/skills/colab-gpu`, `~/.codex/skills/colab-gpu`, or `.agents/skills/colab-gpu` inside a project). Then start a new agent session and ask it which skills it has.
+Or copy [skills/colab-gpu](skills/colab-gpu) into your agent's skills directory (`~/.agents/skills/colab-gpu`, `~/.gemini/config/skills/colab-gpu`, `~/.claude/skills/colab-gpu`, `~/.codex/skills/colab-gpu`, `~/.dsh/skills/colab-gpu`, `~/.workbuddy/skills/colab-gpu`, or `.agents/skills/colab-gpu` inside a project). Then start a new agent session and ask it which skills it has.
 
 ## Before you start
 

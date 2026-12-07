@@ -46,23 +46,43 @@ python3 <skill>/scripts/install_skill.py --targets auto
 python3 <skill>/scripts/install_skill.py --status
 ```
 
-Supported `--targets` values: `agents` (`~/.agents/skills`), `gemini` (`~/.gemini/config/skills`), `claude` (`~/.claude/skills`), `codex` (`~/.codex/skills`), `cursor` (`~/.cursor/skills`), `windsurf` (`~/.codeium/windsurf/skills`), `auto`, or `all`. On Windows use `python` instead of `python3`.
+Supported `--targets` values: `agents` (`~/.agents/skills`), `gemini` (`~/.gemini/config/skills`), `claude` (`~/.claude/skills`), `codex` (`~/.codex/skills`), `dsh` (`~/.dsh/skills`), `workbuddy` (`~/.workbuddy/skills`), `cursor` (`~/.cursor/skills`), `windsurf` (`~/.codeium/windsurf/skills`), `auto`, or `all`. On Windows use `python` instead of `python3`.
 
 Choose one MCP backend (or keep both configured under distinct names):
 
-- **Route A — Browser Notebook MCP (`googlecolab/colab-mcp`)**: zero GCP project setup; works with free or Pro Colab signed into a Chromium browser. Configure in your client's `mcpServers`:
-  ```json
-  {
-    "mcpServers": {
-      "colab-mcp": {
-        "command": "uvx",
-        "args": ["git+https://github.com/googlecolab/colab-mcp"],
-        "timeout": 30000
+- **Route A — Browser Notebook MCP (`googlecolab/colab-mcp`)**: zero GCP project setup; works with free or Pro Colab signed into a Chromium browser.
+  - Claude Code (`~/.claude.json`), WorkBuddy (`~/.workbuddy/mcp.json`), and Antigravity (`~/.gemini/config/mcp_config.json`):
+    ```json
+    {
+      "mcpServers": {
+        "colab-mcp": {
+          "command": "uvx",
+          "args": ["git+https://github.com/googlecolab/colab-mcp"],
+          "timeout": 30000
+        }
       }
     }
-  }
-  ```
-  On macOS GUI clients where `PATH` may omit Homebrew or `~/.local/bin`, set `"command"` to the full path of `uvx` (e.g. `/opt/homebrew/bin/uvx`).
+    ```
+    On macOS GUI clients where `PATH` may omit Homebrew or `~/.local/bin`, set `"command"` to the full path of `uvx` (e.g. `/opt/homebrew/bin/uvx`).
+  - Codex (`~/.codex/config.toml`):
+    ```toml
+    [mcp_servers.colab-mcp]
+    command = "/opt/homebrew/bin/uvx"
+    args = ["git+https://github.com/googlecolab/colab-mcp"]
+    startup_timeout_sec = 60
+    ```
+  - DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml` / `web/cordis.patch.yml`):
+    ```yaml
+    - insert:
+        - id: mcp-colab
+          name: "@deepseek-ai/dsh-mcp-client"
+          config:
+            serverName: colab-mcp
+            transport: stdio
+            command: /opt/homebrew/bin/uvx
+            args:
+              - git+https://github.com/googlecolab/colab-mcp
+    ```
 - **Route B — Hosted Runtime MCP (`colab_mcp_bridge.py`)**: full headless lifecycle (`create_runtime`, `execute_code`, `colab_files.py`), requires `gcloud` ADC login and a Google Cloud project with `colaboratory.googleapis.com` enabled ([docs/connect.md](../../docs/connect.md)). Use the full `python3` / `python` path in GUI client configs.
 
 ## Accelerators

@@ -10,18 +10,38 @@ There are two official ways to connect an AI agent harness to Google Colab:
 ## Route B: Browser Notebook MCP (`googlecolab/colab-mcp`)
 
 1. Install [`uv`](https://docs.astral.sh/uv/) (e.g. `brew install uv` on macOS or `pip install uv`).
-2. Add `colab-mcp` to your client's `mcpServers` config (on macOS GUI apps, prefer the full `uvx` path such as `/opt/homebrew/bin/uvx`):
-   ```json
-   {
-     "mcpServers": {
-       "colab-mcp": {
-         "command": "/opt/homebrew/bin/uvx",
-         "args": ["git+https://github.com/googlecolab/colab-mcp"],
-         "timeout": 30000
+2. Add `colab-mcp` to your client's MCP config (on macOS GUI apps, prefer the full `uvx` path such as `/opt/homebrew/bin/uvx`):
+   - **Claude Code (`~/.claude.json`)**, **WorkBuddy (`~/.workbuddy/mcp.json`)**, **Antigravity (`~/.gemini/config/mcp_config.json`)**:
+     ```json
+     {
+       "mcpServers": {
+         "colab-mcp": {
+           "command": "/opt/homebrew/bin/uvx",
+           "args": ["git+https://github.com/googlecolab/colab-mcp"],
+           "timeout": 30000
+         }
        }
      }
-   }
-   ```
+     ```
+   - **Codex (`~/.codex/config.toml`)**:
+     ```toml
+     [mcp_servers.colab-mcp]
+     command = "/opt/homebrew/bin/uvx"
+     args = ["git+https://github.com/googlecolab/colab-mcp"]
+     startup_timeout_sec = 60
+     ```
+   - **DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml` / `web/cordis.patch.yml`)**:
+     ```yaml
+     - insert:
+         - id: mcp-colab
+           name: "@deepseek-ai/dsh-mcp-client"
+           config:
+             serverName: colab-mcp
+             transport: stdio
+             command: /opt/homebrew/bin/uvx
+             args:
+               - git+https://github.com/googlecolab/colab-mcp
+     ```
 3. Sign into the intended Google account in Chrome or Edge (disable AdBlock / strict tracking prevention for `colab.research.google.com` and ensure your proxy tunnels WebSockets so runtime connection does not hang).
 4. Reload your agent client. Calling `open_colab_browser_connection` opens a bridged notebook tab and unlocks `get_cells`, `add_code_cell`, `update_cell`, and `run_code_cell`. Keep one active notebook tab and switch GPU/CPU in place.
 
