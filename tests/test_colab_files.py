@@ -28,6 +28,7 @@ def http_date(seconds):
 
 class Service(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 32  # the default backlog of 5 can reset connections in the eight-worker test
 
     def reset(self):
         self.token, self.lock, self.clock = "tok", threading.Lock(), 0
@@ -35,6 +36,7 @@ class Service(ThreadingHTTPServer):
         self.log, self.pieces = [], []                 # (method, path, token sent, Range sent), (path, piece number)
         self.cuts, self.chunked_cut, self.broken, self.ghosts = {}, set(), set(), set()
         self.no_length, self.broken_dirs = set(), set()
+        self.etags = {}
         self.after_cut = None                          # called once after a download is cut short
         self.expire_after, self.downloads = None, 0    # the token changes after this many downloads
         self.redirect_to, self.lose_last_piece, self.lose_uploads = None, False, False
@@ -72,8 +74,15 @@ class Handler(BaseHTTPRequestHandler):
     def _start(self, method):
         u = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(u.path).strip("/")
-        self.server.log.append((method, path, self.headers.get(HEADER), self.headers.get("Range")))
-        if self.headers.get(HEADER) != self.server.token:
+        s = self.server
+        with s.lock:
+            s.log.append((method, path, self.headers.get(HEADER), self.headers.get("Range")))
+            accepted = self.headers.get(HEADER) == s.token
+            if accepted and method == "GET" and path.startswith("files/"):
+                s.downloads += 1
+                if s.downloads == s.expire_after:
+                    s.token = "renewed"
+        if not accepted:
             self._send(404, b"{}")
             return None, None
         return path, urllib.parse.parse_qs(u.query)
@@ -104,10 +113,6 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         if s.redirect_to and p == "content/moved.bin":
             return self._send(302, extra=[("Location", s.redirect_to + "/files/content/moved.bin")])
-        with s.lock:
-            s.downloads += 1
-            if s.expire_after is not None and s.downloads >= s.expire_after:
-                s.token = "renewed"
         if p in s.broken:
             return self._send(500, b"{}")
         data = None if p in s.ghosts else s.files.get(p)
@@ -132,6 +137,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
         if p not in s.no_length:
             self.send_header("Content-Length", str(len(body)))
+        if p in s.etags:
+            self.send_header("ETag", s.etags[p])
         self.send_header("Last-Modified", http_date(s.written[p]))
         self.end_headers()
         self.wfile.write(body if cut is None else body[:cut])
@@ -260,7 +267,7 @@ class Tests(unittest.TestCase):
     def test_put_sends_pieces_in_order_at_the_boundaries(self):
         self.assertLess(colab_files.CHUNK, 50 * 1000 * 1000)             # the service's limit for one request
         with patch.object(colab_files, "CHUNK", 1000):
-            for size, pieces in ((0, [None]), (1000, [None]), (1001, [1, -1]), (3500, [1, 2, 3, -1])):
+            for size, pieces in ((0, [None]), (999, [None]), (1000, [None]), (1001, [1, -1]), (3500, [1, 2, 3, -1])):
                 with self.subTest(size=size):
                     src = self.tmp / "big.bin"
                     src.write_bytes(os.urandom(size))
@@ -371,7 +378,119 @@ class Tests(unittest.TestCase):
                 self.assertEqual(neighbour.read_bytes(), b"someone else's file")
                 self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if "film" in p.name), ["film.mp4", "film.mp4.part"])
 
+    def test_get_restarts_for_416_and_changed_or_weak_etags(self):
+        path = "content/version.bin"
+        for name, new, first, second, requests in (
+            ("shorter", b"tiny", '"old"', '"new"', [None, "bytes=5-", None]),
+            ("changed", b"new contents", '"old"', '"new"', [None, "bytes=5-", None]),
+            ("weak", b"new contents", 'W/"same"', 'W/"same"', [None, None]),
+        ):
+            with self.subTest(name=name):
+                self.srv.reset()
+                self.srv.add(path, b"old contents", written=LONG_AGO)
+                self.srv.etags[path] = first
+                self.srv.cuts[path] = [5]
+
+                def change():
+                    self.srv.add(path, new, written=LONG_AGO)
+                    self.srv.etags[path] = second
+
+                self.srv.after_cut = change
+                dst = self.tmp / name
+                code, text = self.cli("get", path, str(dst))
+                self.assertEqual(code, 0, text)
+                self.assertEqual(dst.read_bytes(), new)
+                self.assertEqual([x[3] for x in self.gets()], requests)
+
+    def test_unconfirmed_size_cannot_replace_existing_result(self):
+        path = "content/large.bin"
+        self.srv.add(path, b"replacement")
+        self.srv.no_length.add(path)
+        dst = self.tmp / "large.bin"
+        dst.write_bytes(b"original")
+        with patch.object(colab_files.Runtime, "meta", return_value={}):
+            code, text = self.cli("get", path, str(dst))
+        self.assertEqual(code, 1, text)
+        self.assertEqual(dst.read_bytes(), b"original")
+
+    def test_unrelated_partial_is_preserved(self):
+        self.srv.add("content/report", b"result")
+        neighbour = self.tmp / ".report.colab-part"
+        neighbour.write_bytes(b"personal")
+        code, text = self.cli("get", "content/report", str(self.tmp / "report"))
+        self.assertEqual(code, 0, text)
+        self.assertEqual(neighbour.read_bytes(), b"personal")
+        self.assertEqual((self.tmp / "report").read_bytes(), b"result")
+
+    def test_failed_malformed_connection_file_does_not_print_credentials(self):
+        saved = self.tmp / "unreadable.json"
+        saved.write_text('{"token":"test-secret",')
+        code, text = self.cli("ls", "content", from_file=str(saved))
+        self.assertEqual(code, 1)
+        self.assertIn("connection file", text)
+        self.assertNotIn("test-secret", text)
+
+    def test_service_echoing_secret_in_filename_is_redacted(self):
+        self.srv.add("content/test-secret", b"result")
+        self.srv.token = "test-secret"
+        code, text = self.cli("ls", "content", token=self.srv.token)
+        self.assertEqual(code, 0)
+        self.assertNotIn("test-secret", text)
+
+    def test_download_does_not_truncate_a_link_at_the_partial_path(self):
+        self.srv.add("content/report", b"result")
+        outside = self.tmp / "other"
+        outside.write_bytes(b"personal")
+        link = self.tmp / ".report.colab-part"
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            self.skipTest("symlink creation not permitted here")
+        code, text = self.cli("get", "content/report", str(self.tmp / "report"))
+        self.assertEqual(code, 1, text)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"personal")
+
     # sync
+
+    def test_force_replaces_equal_size_without_time(self):
+        dst = self.tmp / "f"
+        dst.write_bytes(b"old")
+        self.srv.add("content/f", b"new")
+        with patch.object(colab_files.Runtime, "listing", return_value=[{"type": "file", "name": "f", "size": 3}]):
+            code, text = self.cli("sync", "content", str(self.tmp))
+            self.assertEqual(code, 0, text)
+            self.assertIn("metadata only", text)
+            self.assertEqual(dst.read_bytes(), b"old")
+            code, text = self.cli("sync", "content", str(self.tmp), "--force")
+            self.assertEqual(code, 0, text)
+            self.assertEqual(dst.read_bytes(), b"new")
+
+    def test_probe_timeout_is_not_a_missing_file_or_confirmed_expiry(self):
+        self.fill(3)
+        self.srv.ghosts.update(self.srv.files)
+        with patch.object(colab_files.Runtime, "meta", side_effect=TimeoutError("test-secret")) as probe:
+            self.srv.token = "test-secret"
+            code, text = self.cli("sync", "content/out/frames", str(self.tmp / "out"), token="test-secret")
+            self.assertEqual(code, 1, text)
+            self.assertEqual(probe.call_count, 1)
+            self.assertIn("3 files still to fetch", text)
+            self.assertIn("could not verify", text)
+            self.assertNotIn("test-secret", text)
+            self.assertNotIn("no longer", text)
+            code, text = self.cli("ls", "missing", token="test-secret")
+            self.assertEqual(code, 1, text)
+            self.assertIn("could not verify", text)
+            self.assertNotIn("not found", text)
+
+    def test_runtime_rejects_malformed_urls_and_headers_without_echoing_them(self):
+        for url, token in (("https://", "secret"), ("https://secret@localhost", "token"),
+                           (self.url + "?secret", "token"), (self.url, "secret\nBad: value")):
+            with self.subTest(url=url):
+                with self.assertRaises(SystemExit) as exc:
+                    colab_files.Runtime(url, token)
+                self.assertNotIn("secret", str(exc.exception))
+
 
     def test_sync_copies_the_tree_then_skips_then_repairs(self):
         self.fill(5)
@@ -450,13 +569,17 @@ class Tests(unittest.TestCase):
                 dst = self.tmp / ("frames" + workers)
                 code, text = self.cli("sync", "content/out/frames", str(dst), "--workers", workers)
                 self.assertEqual(code, 3, text)
+                self.assertIn("10 downloaded, 0 already here, 0 failed", text)
                 self.assertIn("390 files still to fetch", text)
+                self.assertEqual(len([e for e in self.srv.log if e[1] == "api/contents"]), 1)
                 self.assertIn("get_runtime", text)
                 self.assertEqual(len(list(dst.iterdir())), 10)
                 self.assertLessEqual(len(self.gets()) - 10, most)          # requests sent after the token died
                 code, text = self.cli("sync", "content/out/frames", str(dst), token="renewed")
                 self.assertEqual(code, 0)
                 self.assertIn("390 downloaded, 10 already here, 0 failed", text)
+                self.assertEqual({p.name: p.read_bytes() for p in dst.iterdir()},
+                                 {f.split("/")[-1]: b for f, b in self.srv.files.items()})
 
     def test_sync_reports_a_file_that_left_the_runtime_and_fetches_the_rest(self):
         self.fill(5)
@@ -512,6 +635,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("not found on the runtime", text)
         self.assertNotIn("get_runtime", text)
+
+    def test_local_runtime_token_bypasses_proxies(self):
+        with patch.dict(os.environ, {"HTTP_PROXY": self.other_url, "http_proxy": self.other_url,
+                                     "NO_PROXY": "", "no_proxy": ""}):
+            code, text = self.cli("ls", "content")
+        self.assertFalse(self.other.log)
+        self.assertEqual(code, 0, text)
+
+    def test_upload_needs_a_confirmed_size(self):
+        local = self.tmp / "example"
+        local.write_bytes(b"hello")
+        with patch.object(colab_files.Runtime, "record", return_value={"type": "file"}):
+            code, text = self.cli("put", str(local), "example")
+        self.assertEqual(code, 1)
+        self.assertIn("verify the upload size", text)
 
     def test_the_token_is_not_sent_to_another_address(self):
         self.srv.redirect_to = self.other_url

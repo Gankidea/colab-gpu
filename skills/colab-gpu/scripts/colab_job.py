@@ -35,7 +35,7 @@ def _validate_job_name(root, name):
         raise SystemExit("invalid job name: %r" % (name,))
     resolved_root = root.resolve()
     resolved_job = (resolved_root / name).resolve()
-    if resolved_job.parent != resolved_root:
+    if (root / name).is_symlink() or resolved_job.parent != resolved_root:
         raise SystemExit("invalid job name: %r" % (name,))
     return name
 
@@ -45,23 +45,30 @@ def _validate_extra_env(extra_env):
     parsed = []
     for pair in extra_env:
         if "=" not in pair:
-            raise SystemExit("invalid --env value (expected NAME=VALUE): %s" % pair)
+            raise SystemExit("invalid --env value (expected NAME=VALUE)")
         name, _, value = pair.partition("=")
         if not name or "\0" in name or "\0" in value:
-            raise SystemExit("invalid --env value (expected NAME=VALUE): %s" % pair)
+            raise SystemExit("invalid --env value (expected NAME=VALUE)")
         parsed.append((name, value))
     return parsed
 
 
-def alive(group):
+def alive(group, job=None):
     """Is any process of the job still running? A process that has ended can linger in /proc as a zombie ("Z")."""
+    marker = b"COLAB_JOB_DIR=" + os.fsencode(job.resolve()) if job else None
     for stat in Path("/proc").glob("[0-9]*/stat"):
         try:
-            status, _, pgrp = stat.read_text().rsplit(")", 1)[1].split()[:3]
+            status, _, pgrp = stat.read_text(errors="replace").rsplit(")", 1)[1].split()[:3]
         except (OSError, ValueError, IndexError):
             continue
         if pgrp == group and status != "Z":
-            return True
+            if marker is None:
+                return True
+            try:
+                if marker in stat.with_name("environ").read_bytes().split(b"\0"):
+                    return True
+            except OSError:
+                continue
     return False
 
 
@@ -113,11 +120,18 @@ def start(job, command, extra_env, nvidia_gl):
         env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(icd)
         env["LD_LIBRARY_PATH"] = ":".join(p for p in ("/usr/lib64-nvidia", env.get("LD_LIBRARY_PATH", "")) if p)
     (job / "cmd").write_text(" ".join(command) + "\n")
-    run = 'eval "$1"' if len(command) == 1 else '"$@"'
-    with open(job / "log", "ab") as log_file:
-        subprocess.Popen(["bash", "-c", 'echo $$ > "$0/pid"; ' + run + '; echo $? > "$0/exit"', str(job.resolve())] + command,
-                         env=env, stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
-                         start_new_session=True)
+    env["COLAB_JOB_DIR"] = str(job.resolve())
+    # Keep exit, exec and shell options inside the child so the wrapper records its status.
+    if len(command) == 1:
+        command = ["bash", "-c", command[0]]
+    wrapper = 'echo $$ > "$0/pid" || exit 1; "$@"; echo $? > "$0/exit"'
+    try:
+        with open(job / "log", "ab") as log_file:
+            subprocess.Popen(["bash", "-c", wrapper, str(job.resolve())] + command,
+                             env=env, stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except OSError as exc:
+        raise SystemExit("start did not complete: %s. Check status before using a new name." % exc)
     for _ in range(40):                                   # the job writes its own process id; give it a moment
         if (job / "pid").exists() and (job / "pid").read_text().strip():
             break
@@ -132,6 +146,10 @@ def stop(job):
     except (ValueError, OSError):
         return
     for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        if group <= 1 or not alive(str(group), job):
+            if alive(str(group)):
+                raise SystemExit("cannot verify this job owns the process group; refusing to stop it")
+            return
         try:
             os.killpg(group, sig)
         except ProcessLookupError:
@@ -163,7 +181,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     root = Path(args.jobs)
     if args.cmd == "status" and not args.name:
-        names = sorted(d.name for d in root.iterdir() if d.is_dir()) if root.is_dir() else []
+        names = sorted(d.name for d in root.iterdir() if d.is_dir() and not d.is_symlink()) if root.is_dir() else []
         for name in names:
             print("%s: %s" % (name, state(root / name)))
         if not names:

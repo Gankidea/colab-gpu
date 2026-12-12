@@ -23,9 +23,9 @@ YOUR_PROJECT_ID is a Google Cloud project of yours in which the API colaboratory
 command saves it beside the sign-in, where this program and colab_files.py both find it. To use another project, pass
 --project or set COLAB_QUOTA_PROJECT in the environment. Where `python` is not Python 3, use `python3`.
 
-Python 3.7 or newer, standard library only. Tested on Python 3.12.
+Python 3.9+ target, standard library only.
 """
-import argparse, io, json, os, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import argparse, io, json, math, os, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -68,6 +68,18 @@ def scrub(text):
     return text
 
 
+def scrub_payload(value, envelope=False):
+    """Redact strings before JSON escaping, without changing numbers or protocol identifiers."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, list):
+        return [scrub_payload(item, envelope) for item in value]
+    if isinstance(value, dict):
+        return {scrub(key): item if envelope and key in ("id", "jsonrpc") else scrub_payload(item)
+                for key, item in value.items()}
+    return value
+
+
 def log(text):
     sys.stderr.write("[colab-mcp-bridge] %s\n" % scrub(str(text)))
     sys.stderr.flush()
@@ -78,8 +90,13 @@ def address(setting, google):
     url = os.environ.get(setting)
     if not url:
         return google
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        valid = (parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                 and parsed.username is None and parsed.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
         raise SetupError("%s is set to an address that is not on this machine (or not http/https). It exists for tests only: unset it." % setting)
     return url
 
@@ -92,6 +109,12 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 OPENER = urllib.request.build_opener(_NoRedirects)
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects)
+
+
+def opener(url):
+    # Loopback overrides must stay local even if the user has a system HTTP proxy.
+    return OPENER if url in (GOOGLE_TOKEN_URL, GOOGLE_MCP_URL) else LOCAL_OPENER
 
 
 def credentials_file():
@@ -138,9 +161,12 @@ class SignIn:
         req = urllib.request.Request(self.token_url, data=form, method="POST",
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         try:
-            with OPENER.open(req, timeout=60) as r:
+            with opener(self.token_url).open(req, timeout=60) as r:
                 got = json.loads(r.read())
             token = got["access_token"]
+            lifetime = float(got.get("expires_in", 3600))
+            if not isinstance(token, str) or not token or not math.isfinite(lifetime) or lifetime <= 0:
+                raise ValueError
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")
             e.close()
@@ -149,10 +175,12 @@ class SignIn:
             if "invalid_client" in body or e.code in (400, 401, 403):
                 raise SetupError("Google did not accept the saved sign-in (HTTP %d). Run again:\n  %s" % (e.code, LOGIN))
             raise RenewFailed("Google answered HTTP %d when asked to renew the sign-in" % e.code)
-        except (OSError, ValueError, KeyError) as e:
+        except (ValueError, TypeError, OverflowError, KeyError):
+            raise RenewFailed("could not renew the sign-in: invalid token response from Google")
+        except OSError as e:
             raise RenewFailed("could not renew the sign-in with Google: %s" % e)
         remember_secret(token)
-        self.token, self.ends = token, time.time() + float(got.get("expires_in", 3600))
+        self.token, self.ends = token, time.time() + lifetime
 
     def get(self, rejected=None):
         """A token to use. `rejected` is a token the server has just refused: it is replaced, once, however many
@@ -218,11 +246,12 @@ class Call:
         """Pass on what the server sent, apart from a second answer to a request that already has one."""
         out = []
         for m in (obj if isinstance(obj, list) else [obj]):
-            if isinstance(m, dict) and "method" not in m and ("result" in m or "error" in m):
-                if m.get("id") in self.waiting:
-                    self.waiting.remove(m.get("id"))
-                elif m.get("id") is not None:
+            if not isinstance(m, dict) or m.get("jsonrpc") != "2.0":
+                continue
+            if "method" not in m:
+                if ("result" in m) == ("error" in m) or m.get("id") not in self.waiting:
                     continue
+                self.waiting.remove(m["id"])
             out.append(m)
         self.seen.extend(out)
         if out:
@@ -247,7 +276,7 @@ class Bridge:
         self.session_id, self.revision = None, None
 
     def write(self, obj):
-        line = scrub(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+        line = json.dumps(scrub_payload(obj, envelope=True), ensure_ascii=False, separators=(",", ":"))
         with self.out_lock:
             self.out.write(line + "\n")
             self.out.flush()
@@ -260,7 +289,8 @@ class Bridge:
                 headers["Mcp-Session-Id"] = self.session_id
             if self.revision and self.revision >= "2025-06-18":
                 headers["MCP-Protocol-Version"] = self.revision
-        return OPENER.open(urllib.request.Request(self.mcp_url, data=body, method="POST", headers=headers), timeout=READ_TIMEOUT)
+        req = urllib.request.Request(self.mcp_url, data=body, method="POST", headers=headers)
+        return opener(self.mcp_url).open(req, timeout=READ_TIMEOUT)
 
     def post(self, body):
         """One message to the server. A 401 means the token was not accepted: renew it once and send again."""
@@ -306,6 +336,7 @@ class Bridge:
             with resp:
                 sid = resp.headers.get("Mcp-Session-Id")
                 if sid:
+                    remember_secret(sid)
                     with self.state_lock:
                         self.session_id = sid
                 if resp.status not in (202, 204):
@@ -403,8 +434,8 @@ def check(bridge):
         return next((m for m in seen if isinstance(m, dict) and m.get("id") == msg_id and ("result" in m or "error" in m)), {})
 
     def refused(answer):
-        text = json.dumps(answer.get("error") or answer.get("result") or "no answer")
-        print("NOT CONNECTED. Colab said: " + scrub(text)[:300])
+        text = json.dumps(scrub_payload(answer.get("error") or answer.get("result") or "no answer"))
+        print("NOT CONNECTED. Colab said: " + text[:300])
         if fix_for(text):
             print("Fix: " + fix_for(text))
         return 1
@@ -413,18 +444,39 @@ def check(bridge):
                                   "clientInfo": {"name": "colab-mcp-bridge-check", "version": "1"}})
     if not isinstance(first.get("result"), dict):
         return refused(first)
-    bridge.revision = str(first["result"].get("protocolVersion") or "")
+    revision = first["result"].get("protocolVersion")
+    if not isinstance(revision, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", revision) or revision > NEWEST_REVISION:
+        raise SetupError("initialize returned an invalid or unsupported protocolVersion; check the MCP endpoint")
+    bridge.revision = revision
     bridge.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
     listed = ask(2, "tools/list", {})
     tools = listed.get("result", {}).get("tools") if isinstance(listed.get("result"), dict) else None
-    if not tools:
+    if "error" in listed:
         return refused(listed)
+    if not isinstance(tools, list) or not any(isinstance(t, dict) and t.get("name") == "list_runtime_specs" for t in tools):
+        raise SetupError("tools/list did not include list_runtime_specs; check that you selected the hosted Colab MCP")
     specs = ask(3, "tools/call", {"name": "list_runtime_specs", "arguments": {}})
     result = specs.get("result")
     if not isinstance(result, dict) or result.get("isError"):
         return refused(specs)
-    found = json.dumps(result.get("structuredContent") or result.get("content"))
-    print("CONNECTED: %d tools, %d GPU options listed for this account." % (len(tools), found.count("VARIANT_GPU")))
+    data = result.get("structuredContent")
+    if data is None and isinstance(result.get("content"), list):
+        for part in result["content"]:
+            if isinstance(part, dict) and part.get("type") == "text":
+                try:
+                    data = json.loads(part["text"])
+                except (ValueError, TypeError, KeyError):
+                    continue
+                if isinstance(data, dict) and "runtimeSpecs" in data:
+                    break
+    rows = data.get("runtimeSpecs") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("key"), dict)
+                                             and isinstance(row["key"].get("variant"), str) for row in rows):
+        raise SetupError("list_runtime_specs returned an unrecognized runtimeSpecs structure; check the MCP version")
+    gpu = [row for row in rows if row["key"]["variant"] == "VARIANT_GPU"]
+    eligible = sum(row.get("eligible") is True for row in gpu)
+    print("CONNECTED: %d tools, %d GPU options listed for this account. %d marked eligible; no runtime allocated by this check."
+          % (len(tools), len(gpu), eligible))
     return 0
 
 

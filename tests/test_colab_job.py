@@ -1,10 +1,11 @@
 """Tests of skills/colab-gpu/scripts/colab_job.py, which runs on the Colab runtime.
 
-Linux only, like the script: it reads /proc and starts jobs with bash. On other systems every test is skipped.
+Linux process tests use /proc. Input validation is portable and the shell wrapper also runs on macOS.
 Run: python tests/test_colab_job.py
 """
 import os, shutil, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = str(Path(__file__).resolve().parents[1] / "skills" / "colab-gpu" / "scripts" / "colab_job.py")
 if not Path(SCRIPT).exists():                                   # run beside the script, as on a Colab runtime
@@ -50,6 +51,23 @@ class Tests(unittest.TestCase):
         self.assertIn("render: running, pid ", out)
         self.assertTrue(self.until(lambda: "drawing" in self.job("status", "render")))
         self.assertEqual(sorted(p.name for p in (self.tmp / "jobs" / "render").iterdir()), ["cmd", "log", "pid"])
+
+    def test_simultaneous_starts_claim_one_job(self):
+        args = [sys.executable, SCRIPT, "start", "race", "--", "echo once >> count; exit 7"]
+        clients = [subprocess.Popen(args, cwd=self.tmp) for _ in range(8)]
+        self.assertEqual([p.wait(timeout=10) for p in clients], [0] * 8)
+        self.assertTrue(self.until(lambda: "ended with exit code 7" in self.job("status", "race")))
+        self.assertEqual((self.tmp / "count").read_text(), "once\n")
+
+    def test_stop_refuses_a_pid_from_a_different_job(self):
+        self.job("start", "owner", "--", "sleep 45")
+        other = self.tmp / "jobs" / "other"
+        other.mkdir()
+        shutil.copy(other.parent / "owner" / "pid", other)
+        r = subprocess.run([sys.executable, SCRIPT, "stop", "other"], cwd=self.tmp,
+                           capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("running", self.job("status", "owner"))
 
     def test_starting_the_same_job_twice_starts_it_once(self):
         for _ in range(2):
@@ -218,6 +236,44 @@ class TestValidation(unittest.TestCase):
                 self.colab_job._validate_extra_env([bad])
         self.assertEqual(self.colab_job._validate_extra_env(["SHOT=12", "EMPTY=", "EXPR=a=b"]),
                          [("SHOT", "12"), ("EMPTY", ""), ("EXPR", "a=b")])
+
+    @unittest.skipUnless(os.name == "posix", "requires bash")
+    def test_shell_exit_and_directory_change_leave_a_status(self):
+        job = self.tmp / "shell"
+        popen = subprocess.Popen
+        children = []
+
+        def capture(*args, **kwargs):
+            children.append(popen(*args, **kwargs))
+            return children[-1]
+
+        with patch.object(subprocess, "Popen", capture):
+            self.colab_job.start(job, ["cd / && exit 7"], [], False)
+        children[0].wait(timeout=5)
+        self.assertEqual(self.colab_job.state(job), "ended with exit code 7")
+
+    def test_failure_to_spawn_is_actionable_and_does_not_replay(self):
+        job = self.tmp / "failed"
+        with patch.object(subprocess, "Popen", side_effect=OSError("cannot spawn")) as launch:
+            with self.assertRaisesRegex(SystemExit, "start did not complete"):
+                self.colab_job.start(job, ["true"], [], False)
+            self.colab_job.start(job, ["true"], [], False)
+            launch.assert_called_once()
+        self.assertEqual(self.colab_job.state(job), "start did not complete")
+
+    def test_sibling_alias_is_not_a_job(self):
+        (self.tmp / "real").mkdir()
+        try:
+            (self.tmp / "alias").symlink_to(self.tmp / "real", target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        with self.assertRaises(SystemExit):
+            self.colab_job._validate_job_name(self.tmp, "alias")
+
+    def test_bad_env_does_not_print_its_value(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.colab_job._validate_extra_env(["=private-value"])
+        self.assertNotIn("private-value", str(caught.exception))
 
     def test_cli_rejects_traversal_job_name(self):
         r = subprocess.run([sys.executable, "-B", SCRIPT, "start", "../evil", "--", "true"],

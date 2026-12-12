@@ -18,17 +18,17 @@ Remote paths are absolute without the leading slash: `content/film` is `/content
 `put` makes the folders it needs and checks the size the service reports for what arrived.
 `get` and `sync` download to a temporary file (`.<name>.colab-part`) and replace a file only after checking the new copy
 against the size the service states. Within one run a dropped connection is retried, and a file that has stopped
-changing continues from the bytes already received.
+changing continues from the bytes already received. A new process starts the file from byte zero.
 `sync` copies the files in a folder and in every folder under it to this machine. It skips a file that is already here
 with the same size and a modification time within two seconds (the same size alone when the runtime gives no time),
 never removes a finished file, and can be run again after any interruption. It leaves unfinished work on the runtime:
 names that end in `.tmp` or `.part` or contain `.tmp.`. `--ext .png` limits it to one
-kind of file and `--flat` to the top folder.
+kind of file and `--flat` to the top folder. Use `--force` to fetch again even if the metadata matches.
 
 Exit codes: 0 done. 1 something failed. 2 the command line was wrong. 3 the token in a `--from` file has expired: call
 `get_runtime` again, save the new result and run the same command again. With `--runtime` that never comes up.
 
-Python 3.7 or newer, standard library only. Tested on Python 3.12.
+Python 3.9+ target, standard library only.
 """
 import argparse, base64, concurrent.futures as cf, datetime, http.client, json, os, re, ssl, stat, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
@@ -38,6 +38,7 @@ from pathlib import Path
 CHUNK = 16 * 1024 * 1024          # file bytes per upload request; the service accepts under 50 MB
 RETRIES = 4
 EXPIRED = "the token has expired: call get_runtime again, save the new result and run the same command again"
+PROBE_ERROR = "could not verify runtime access; check the connection and try again"
 EXPIRED_EXIT = 3                  # 2 is what the command-line parser uses for a wrong command line
 WINDOWS_ONLY = {"CON", "PRN", "AUX", "NUL"} | {"%s%d" % (p, i) for p in ("COM", "LPT") for i in range(1, 10)}
 
@@ -71,6 +72,20 @@ def _settled(headers):
         return False
 
 
+def _discard_matching_partial(partial, local):
+    """Only discard an old scratch file when all its bytes are present in the finished download."""
+    try:
+        if partial.is_symlink() or partial.stat().st_size >= local.stat().st_size:
+            return
+        with partial.open("rb") as old, local.open("rb") as new:
+            for block in iter(lambda: old.read(1 << 20), b""):
+                if block != new.read(len(block)):
+                    return
+        partial.unlink()
+    except OSError:
+        pass  # The download is complete. Leave inaccessible scratch files alone.
+
+
 def _one_name_per_case(folder):
     """True when this folder's disk treats Frame.png and frame.png as one file."""
     fd, p = tempfile.mkstemp(dir=str(folder), prefix="caseTest")
@@ -96,14 +111,24 @@ def _unfinished(name):
 
 class Runtime:
     def __init__(self, url, token):
-        u = urllib.parse.urlsplit(url)
+        try:
+            if not isinstance(url, str):
+                raise ValueError
+            u = urllib.parse.urlsplit(url)
+            if not u.hostname or u.username is not None or u.query or u.fragment or u.port == 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise SystemExit("invalid runtime address") from None
+        if not isinstance(token, str) or not token or not token.isascii() or not token.isprintable():
+            raise SystemExit("invalid runtime token")
         is_local = u.hostname in ("127.0.0.1", "localhost", "::1")
         if u.scheme != "https" and not (is_local and u.scheme == "http"):
             raise SystemExit("the runtime's address must start with https://")
         self.url = url.rstrip("/")
         self.token = token
         self.headers = {"X-Colab-Runtime-Proxy-Token": token}
-        self.opener = urllib.request.build_opener(_SameAddressOnly)
+        proxy = urllib.request.ProxyHandler({}) if is_local else urllib.request.ProxyHandler()
+        self.opener = urllib.request.build_opener(proxy, _SameAddressOnly)
 
     def scrub(self, text):
         text = str(text)
@@ -141,9 +166,18 @@ class Runtime:
     def token_expired(self):
         """A 404 can mean a missing file or a dead token. The runtime's root folder always exists, so ask for that."""
         try:
-            return self.meta("") is None
-        except Exception:
-            return False
+            root = self.meta("")
+            if root is None:
+                return True
+            if isinstance(root, dict) and root.get("type") == "directory":
+                return False
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code == 401:
+                return True
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        return None  # A failed probe cannot confirm either expiry or a missing path.
 
     def listing(self, remote_dir):
         with self._open("api/contents/" + remote_dir.strip("/"), query="?content=1", timeout=120) as r:
@@ -179,7 +213,9 @@ class Runtime:
                 with self._open("api/contents/" + remote, method="PUT", body=body, timeout=600) as r:
                     r.read()
         arrived = self.record(remote).get("size")            # no record at all is an error, raised as HTTP 404
-        if arrived is not None and arrived != size:
+        if type(arrived) is not int:
+            raise SystemExit("could not verify the upload size on the runtime")
+        if arrived != size:
             raise SystemExit("%s is incomplete on the runtime (%d of %d bytes): upload it again" % (remote, arrived, size))
         return size
 
@@ -188,8 +224,18 @@ class Runtime:
         `expect` is the size to insist on when the reply itself does not state one."""
         local = Path(local)
         local.parent.mkdir(parents=True, exist_ok=True)
-        tmp = str(local.with_name("." + local.name + ".colab-part"))   # ours by its name; one left by a killed run is reused
-        open(tmp, "wb").close()
+        partial = local.with_name("." + local.name + ".colab-part")
+        try:
+            with partial.open("xb"):
+                pass
+            tmp = partial
+        except FileExistsError:
+            if partial.is_symlink() or not partial.is_file() or partial.stat().st_nlink != 1:
+                raise IOError("unsafe partial download path: %s" % partial)
+            # An interrupted run may have left bytes here. Never truncate an unknown file.
+            fd, name = tempfile.mkstemp(dir=str(local.parent), suffix=".colab-part")
+            os.close(fd)
+            tmp = Path(name)
         have, total, tag, resume, last = 0, None, None, False, None
         try:
             for attempt in range(RETRIES):
@@ -198,15 +244,16 @@ class Runtime:
                     with self._open("files/" + remote.strip("/"), headers=ask, timeout=600) as r:
                         now = r.headers.get("ETag") or r.headers.get("Last-Modified")
                         if r.status == 206:
-                            part = re.match(r"bytes (\d+)-\d+/(\d+)", r.headers.get("Content-Range") or "")
-                            if not part or int(part.group(1)) != have or int(part.group(2)) != total or now != tag:
+                            expected = "bytes %d-%d/%d" % (have, total - 1, total) if ask else None
+                            if not ask or r.headers.get("Content-Range") != expected or now != tag:
                                 have = 0                      # not the rest of the file we were fetching
                                 raise IOError("the file changed on the runtime during the download")
                         else:                                 # the whole file, from its first byte
                             have = 0
                             length = r.headers.get("Content-Length")
                             total, tag = (int(length) if length else None), now
-                            resume = total is not None and bool(tag) and (bool(r.headers.get("ETag")) or _settled(r.headers))
+                            stable = tag.startswith('"') if r.headers.get("ETag") else _settled(r.headers)
+                            resume = total is not None and bool(tag) and stable
                         with open(tmp, "r+b") as out:
                             out.truncate(have)
                             out.seek(have)
@@ -219,7 +266,9 @@ class Runtime:
                     if total is None and expect is None:      # a reply without a length: ask the service for the size
                         expect = (self.meta(remote) or {}).get("size")
                     goal = total if total is not None else expect
-                    if goal is not None and have != goal:
+                    if goal is None:
+                        raise IOError("could not verify the download size")
+                    if have != goal:
                         raise IOError("received %d of %d bytes" % (have, goal))
                     if mtime:
                         try:
@@ -227,6 +276,8 @@ class Runtime:
                         except OSError:
                             pass                              # the copy is good; it will be fetched again next time
                     os.replace(tmp, local)
+                    if tmp != partial:
+                        _discard_matching_partial(partial, local)
                     return have
                 except urllib.error.HTTPError as e:
                     if e.code == 416:                         # the file is now shorter than what we hold: start again
@@ -241,13 +292,14 @@ class Runtime:
                     last = e
                 except (OSError, http.client.HTTPException) as e:
                     last = e
-                time.sleep(2 * (attempt + 1))
+                if attempt + 1 < RETRIES:
+                    time.sleep(2 * (attempt + 1))
             raise IOError("download failed: %s (%s)" % (remote, last))
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
-    def sync(self, remote_dir, local_dir, ext=None, workers=8, flat=False):
+    def sync(self, remote_dir, local_dir, ext=None, workers=8, flat=False, force=False):
         """Copy the files of a remote folder to this machine. Returns counts and the list of failures."""
         local_dir = Path(local_dir)
         local_dir.mkdir(parents=True, exist_ok=True)
@@ -278,9 +330,15 @@ class Runtime:
             try:
                 entries = self.listing(rdir)
             except urllib.error.HTTPError as e:
-                if top or (e.code == 404 and self.token_expired()):
+                if top or e.code == 401:
                     raise
                 e.close()
+                if e.code in (403, 404):
+                    expired = self.token_expired()
+                    if expired is None:
+                        raise IOError(PROBE_ERROR) from None
+                    if expired:
+                        raise
                 failed.append((rdir, "could not be listed (HTTP %d)" % e.code))
                 return
             for e in entries:
@@ -293,31 +351,35 @@ class Runtime:
                         continue
                     size, when = e.get("size"), _stamp(e.get("last_modified"))
                     here = dst.stat() if dst.exists() else None
-                    if here and size is not None and here.st_size == size and (when is None or abs(here.st_mtime - when) < 2):
+                    if (not force and here and stat.S_ISREG(here.st_mode) and here.st_size == size
+                            and (when is None or abs(here.st_mtime - when) < 2)):
                         kept += 1
                     else:
                         todo.append((rpath, dst, size, when))
 
         walk(remote_dir, local_dir, top=True)
         skipped = len(failed)
-        expired, lock = threading.Event(), threading.Lock()
+        stopped, lock = threading.Event(), threading.Lock()
+        expired = False
 
         def pull(item):
+            nonlocal expired
             rpath, dst, size, when = item
-            if expired.is_set():
+            if stopped.is_set():
                 return 0
             try:
                 self.get(rpath, dst, mtime=when, expect=size)
                 return 1
             except urllib.error.HTTPError as e:
                 e.close()
-                if e.code == 401 or (e.code in (403, 404) and self.token_expired()):
-                    with lock:
-                        if not expired.is_set() and (e.code == 401 or self.token_expired()):
-                            expired.set()
-                    if expired.is_set():
-                        return 0
                 with lock:
+                    if e.code in (401, 403, 404):
+                        if stopped.is_set():
+                            return 0
+                        expired = e.code == 401 or self.token_expired()
+                        if expired is not False:
+                            stopped.set()
+                            return 0
                     failed.append((rpath, "no longer on the runtime" if e.code == 404 else "HTTP %d" % e.code))
             except Exception as e:                           # one bad file must not stop the rest
                 with lock:
@@ -326,7 +388,7 @@ class Runtime:
 
         with cf.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             done = sum(ex.map(pull, todo))
-        return {"downloaded": done, "kept": kept, "failed": failed, "expired": expired.is_set(),
+        return {"downloaded": done, "kept": kept, "failed": failed, "expired": expired,
                 "left": len(todo) - done - (len(failed) - skipped)}
 
 
@@ -413,9 +475,12 @@ def connect(args):
                     print("note: %s is readable by group/others; run chmod 600 and delete it when done" % args.from_file, file=sys.stderr)
             except OSError:
                 pass
-        raw = from_path.read_bytes()
-        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
-        info = _connection_info(json.loads(text))
+        try:
+            raw = from_path.read_bytes()
+            text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+            info = _connection_info(json.loads(text))
+        except (OSError, ValueError, TypeError):
+            raise SystemExit("cannot read the connection file; save get_runtime as JSON and try again") from None
         if not info:
             raise SystemExit("no connectionInfo with a url and a token in " + args.from_file)
         url, token = info["url"], info["token"]
@@ -439,6 +504,7 @@ def main(argv=None):
     p = sub.add_parser("get"); p.add_argument("remote"); p.add_argument("local")
     p = sub.add_parser("sync"); p.add_argument("remote"); p.add_argument("local")
     p.add_argument("--ext"); p.add_argument("--workers", type=int, default=8); p.add_argument("--flat", action="store_true")
+    p.add_argument("--force", action="store_true", help="download even when local metadata matches")
     args = ap.parse_args(argv)
     rt, renew = connect(args)
     code = run(rt, args)
@@ -459,7 +525,7 @@ def run(rt, args):
     try:
         if args.cmd == "ls":
             for e in sorted(rt.listing(args.remote), key=lambda e: e["name"]):
-                print("%-9s %12s  %s" % (e["type"], e.get("size") if e.get("size") is not None else "", e["name"]))
+                print(rt.scrub("%-9s %12s  %s" % (e["type"], e.get("size") if e.get("size") is not None else "", e["name"])))
         elif args.cmd == "mkdir":
             rt.mkdir(args.remote)
             print("folder ready:", args.remote)
@@ -468,17 +534,27 @@ def run(rt, args):
         elif args.cmd == "get":
             print("downloaded %s (%d bytes) -> %s" % (args.remote, rt.get(args.remote, args.local), args.local))
         elif args.cmd == "sync":
-            r = rt.sync(args.remote, args.local, args.ext, args.workers, args.flat)
+            r = rt.sync(args.remote, args.local, args.ext, args.workers, args.flat, args.force)
             print("synced %s: %d downloaded, %d already here, %d failed" % (args.remote, r["downloaded"], r["kept"], len(r["failed"])))
+            if r["kept"]:
+                print("Skipped files match metadata only. Use --force to download again.")
             for rpath, why in r["failed"]:
-                print("  FAILED", rpath, why)
+                print("  FAILED", rt.scrub(rpath), rt.scrub(why))
+            if r["expired"] is None:
+                print("%d files still to fetch; %s" % (r["left"], PROBE_ERROR), file=sys.stderr)
+                return 1
             if r["expired"]:
                 print("%d files still to fetch; %s" % (r["left"], "the token expired, fetching a new one" if renewable else EXPIRED))
                 return EXPIRED_EXIT
             return 1 if r["failed"] else 0
     except urllib.error.HTTPError as e:
         where = rt.scrub(urllib.parse.unquote(e.url.split("?")[0]))
-        if e.code == 401 or (e.code in (403, 404) and rt.token_expired()):
+        e.close()
+        expired = e.code == 401 or (e.code in (403, 404) and rt.token_expired())
+        if expired is None:
+            print(PROBE_ERROR, file=sys.stderr)
+            return 1
+        if expired:
             if not renewable:
                 print("HTTP %d on %s; %s" % (e.code, where, EXPIRED), file=sys.stderr)
             return EXPIRED_EXIT

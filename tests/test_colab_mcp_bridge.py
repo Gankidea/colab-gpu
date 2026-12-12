@@ -29,6 +29,11 @@ class Service(ThreadingHTTPServer):
         self.strict, self.ready = False, False          # strict: refuse requests until `initialized` has arrived
         self.slow_401 = 0.0
         self.gate = threading.Event()
+        self.full, self.cancelled = threading.Event(), threading.Event()
+        self.hold_slow = False
+        self.tools = [{"name": "list_runtime_specs"}, {"name": "execute_code"}]
+        self.specs = {"structuredContent": {"runtimeSpecs": [{"key": {"variant": "VARIANT_GPU", "accelerator": "T4"}}]}}
+        self.revision = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -63,6 +68,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         s = self.server
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("http://"):
+            return self._send(403, b"test request reached the proxy")
         if self.path == "/token":
             form = urllib.parse.parse_qs(raw.decode())
             s.token_calls += 1
@@ -75,6 +82,9 @@ class Handler(BaseHTTPRequestHandler):
             token = "tok-%d" % s.token_calls
             s.valid.add(token)
             return self._send(200, json.dumps({"access_token": token, "expires_in": s.lifetime, "token_type": "Bearer"}).encode())
+        if self.path == "/drop":
+            self.close_connection = True  # disconnect before any HTTP response
+            return
         if self.path == "/elsewhere":
             s.elsewhere += 1
             return self._send(200, b"{}")
@@ -101,12 +111,14 @@ class Handler(BaseHTTPRequestHandler):
             if not s.api_enabled:
                 return self._send(403, json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": 403, "message":
                                   "Colab API has not been used in project 1 before or it is disabled. SERVICE_DISABLED"}}).encode())
-            return self._send(200, json.dumps(ok({"protocolVersion": params.get("protocolVersion"), "serverInfo": {"name": "stand-in"}})).encode(),
+            return self._send(200, json.dumps(ok({"protocolVersion": s.revision if s.revision is not None else params.get("protocolVersion"), "serverInfo": {"name": "stand-in"}})).encode(),
                               extra=[("Mcp-Session-Id", "sess-1")])
         if method == "notifications/initialized":
             time.sleep(0.3)
             s.ready = True
             return self._send(202)
+        if method == "notifications/cancelled":
+            s.cancelled.set()
         if mid is None:
             return self._send(202)
         if s.strict and not s.ready:
@@ -114,18 +126,24 @@ class Handler(BaseHTTPRequestHandler):
         if method == "tools/list":
             if not s.tools_ok:
                 return self._send(503, b"busy", "text/plain")
-            return self._stream([ok({"tools": [{"name": "list_runtime_specs"}, {"name": "execute_code"}]})])
+            return self._stream([ok({"tools": s.tools})])
         name, args = params.get("name"), params.get("arguments") or {}
         if name == "list_runtime_specs":
             if not s.scopes_ok:
                 return self._send(403, refused("Request had insufficient authentication scopes."))
             if self.headers.get("x-goog-user-project") == "no-such-project":
                 return self._send(403, refused("The colaboratory.googleapis.com API requires a quota project, which is not set by default."))
-            return self._send(200, json.dumps(ok({"structuredContent": {"runtimeSpecs": [{"key": {"variant": "VARIANT_GPU", "accelerator": "T4"}}]}})).encode())
+            return self._send(200, json.dumps(ok(s.specs)).encode())
         if name == "echo":
             return self._send(200, json.dumps(ok({"content": [{"type": "text", "text": args.get("text", "")}]}), ensure_ascii=False).encode("utf-8"))
         if name == "slow":
-            time.sleep(1.5)
+            if s.hold_slow:
+                if sum(m["name"] == "slow" for m in s.seen) == 32:
+                    s.full.set()
+                if not s.gate.wait(15):
+                    return self._send(504, b"test gate timed out")
+            else:
+                time.sleep(1.5)
             return self._send(200, json.dumps(ok({"content": [{"type": "text", "text": "slow done"}]})).encode())
         progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}
         if name == "two_events":
@@ -148,6 +166,10 @@ class Handler(BaseHTTPRequestHandler):
         if name == "rate_limited":                                        # as Google's server refused a burst of calls on 4 Dec 2026
             return self._send(429, b"event: message\ndata: " + refused("Quota exceeded for quota metric 'Execute Code requests'") + b"\n\n",
                               "text/event-stream")
+        if name == "session_leak":
+            return self._send(500, ("Mcp-Session-Id: " + self.headers["Mcp-Session-Id"]).encode())
+        if name == "malformed":
+            return self._send(200, b'{"unexpected":"payload"}')
         if name == "leak":
             return self._send(500, ("the caller sent " + auth).encode(), "text/plain")
         if name == "leak_json":
@@ -319,16 +341,27 @@ class Tests(unittest.TestCase):
 
     def test_notifications_get_through_while_every_worker_is_busy(self):
         r = self.opened()
+        self.srv.hold_slow = True
         for i in range(40):
             r.call(100 + i, "slow")
-        time.sleep(0.4)
+        self.assertTrue(self.srv.full.wait(10), "32 workers did not enter the stand-in")
+        sent = time.time()
         r.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 100}})
-        first_answer = r.answer()
+        self.assertTrue(self.srv.cancelled.wait(1.4), "cancellation was queued behind held calls")
         cancelled = [m for m in self.srv.seen if m["method"] == "notifications/cancelled"]
         self.assertEqual(len(cancelled), 1)
         slow_started = sorted(m["when"] for m in self.srv.seen if m["name"] == "slow")
-        self.assertLess(cancelled[0]["when"], slow_started[0] + 1.4)             # before the first slow call could finish
-        self.assertIn("result", first_answer)
+        self.assertEqual(len(slow_started), 32)
+        self.assertGreaterEqual(cancelled[0]["when"], sent)
+        self.assertLess(cancelled[0]["when"], slow_started[0] + 1.4)
+        self.assertTrue(r.lines.empty())
+        self.srv.gate.set()
+        answers = [r.answer() for _ in range(40)]
+        self.assertTrue(all("result" in answer for answer in answers))
+        self.assertEqual(sorted(a["id"] for a in answers), list(range(100, 140)))
+        self.assertEqual(r.stop()[0], 0)
+        self.assertEqual(len(r.raw), 41)  # initialize + 40 replies, none for cancellation
+        self.assertEqual(sum(m["method"] == "notifications/cancelled" for m in self.srv.seen), 1)
 
     def test_a_line_that_is_not_json_is_skipped(self):
         r = self.opened()
@@ -490,6 +523,25 @@ class Tests(unittest.TestCase):
         for secret in secrets:
             self.assertNotIn(secret, printed)
 
+    def test_redaction_keeps_jsonrpc_ids_and_escapes_intact(self):
+        import io
+        from unittest.mock import patch
+        sys.path.insert(0, str(Path(BRIDGE).parent))
+        self.addCleanup(sys.path.remove, str(Path(BRIDGE).parent))
+        import colab_mcp_bridge as bridge
+        output = io.StringIO()
+        secret = 'test"quoted'
+        with patch.object(bridge, "HIDDEN", ["1234", secret]):
+            bridge.Bridge(None, None, None, output).write([
+                {"jsonrpc": "2.0", "id": 1234, "result": {"text": secret, secret: "key"}, "debug": secret},
+                {"jsonrpc": "2.0", "id": "1234", "error": {"message": "session 1234"}}])
+        answers = json.loads(output.getvalue())
+        self.assertEqual([m["id"] for m in answers], [1234, "1234"])
+        self.assertEqual(answers[0]["result"]["text"], "<hidden>")
+        self.assertNotIn(secret, answers[0]["result"])
+        self.assertEqual(answers[0]["debug"], "<hidden>")
+        self.assertEqual(answers[1]["error"]["message"], "session <hidden>")
+
     def test_scrub_redacts_url_encoded_secrets(self):
         sys.path.insert(0, str(Path(BRIDGE).parent))
         sys.dont_write_bytecode = True
@@ -537,7 +589,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.answer()["id"], 8)
 
     def test_an_unreachable_server_becomes_an_error_and_the_bridge_stays_up(self):
-        r = self.start(COLAB_MCP_URL="http://127.0.0.1:9/mcp")
+        r = self.start(COLAB_MCP_URL=self.url + "/drop")
         r.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn("could not reach Colab", r.answer(timeout=30)["error"]["message"])
         r.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
@@ -550,7 +602,81 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.answer()["id"], 2)
         self.assertEqual(r.p.wait(timeout=20), 0)
 
+    def test_malformed_reply_produces_only_one_error(self):
+        r = self.opened()
+        r.call(2, "malformed")
+        answer = r.answer()
+        self.assertEqual(answer.get("id"), 2)
+        self.assertIn("error", answer)
+        self.assertTrue(r.nothing_more())
+
+    def test_session_id_is_never_echoed_in_errors(self):
+        r = self.opened()
+        r.call(2, "session_leak")
+        self.assertNotIn("sess-1", r.answer()["error"]["message"])
+        self.assertNotIn("sess-1", r.stop()[1])
+
+    def test_invalid_token_lifetime_gets_a_clean_error(self):
+        self.srv.lifetime = "not-a-number"
+        code, out, err = self.run_once("--project", "p")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("renew", err)
+
+    def test_loopback_overrides_never_send_credentials_to_a_proxy(self):
+        code, out, err = self.run_once("--project", "p", "--check", http_proxy=self.other_url,
+                                       HTTP_PROXY=self.other_url, NO_PROXY="", no_proxy="")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.srv.seen), 4)
+        self.assertEqual(self.other.seen, [])
+
+    def test_invalid_override_is_rejected_before_login(self):
+        for url in ("http://[::1", "http://localhost:bad/mcp", "http://user@localhost/mcp"):
+            with self.subTest(url=url):
+                code, out, err = self.run_once("--project", "p", COLAB_MCP_URL=url)
+                self.assertEqual(code, 1)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.srv.token_calls, 0)
+
     # --check
+
+    def test_check_requires_negotiation(self):
+        self.srv.revision = ""
+        code, out, err = self.run_once("--project", "p", "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("protocolVersion", out)
+
+    def test_check_requires_the_specs_tool(self):
+        self.srv.tools = [{"name": "execute_code"}]
+        code, out, err = self.run_once("--project", "p", "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("list_runtime_specs", out)
+        self.assertNotIn("tools/call", [m["method"] for m in self.srv.seen])
+
+    def test_check_counts_only_gpu_keys_and_reports_eligibility(self):
+        data = {"runtimeSpecs": [{"key": {"variant": "VARIANT_CPU"}, "description": "VARIANT_GPU"},
+                                 {"key": {"variant": "VARIANT_GPU"}, "eligible": False},
+                                 {"key": {"variant": "VARIANT_GPU"}, "eligible": True}]}
+        for result in ({"structuredContent": data}, {"content": [{"type": "text", "text": json.dumps(data)}]}):
+            self.srv.specs = result
+            code, out, err = self.run_once("--project", "p", "--check")
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("2 GPU options listed", out)
+            self.assertIn("1 marked eligible", out)
+            self.assertIn("no runtime allocated", out)
+        self.srv.specs = {"structuredContent": {"runtimeSpecs": []}}
+        code, out, err = self.run_once("--project", "p", "--check")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("0 GPU options listed", out)
+
+    def test_check_rejects_unrecognized_specs(self):
+        for result in ({"content": [{"type": "text", "text": "VARIANT_GPU"}]},
+                       {"structuredContent": {"runtimeSpecs": [None]}}):
+            self.srv.specs = result
+            code, out, err = self.run_once("--project", "p", "--check")
+            self.assertEqual(code, 1)
+            self.assertIn("runtimeSpecs", out)
+
 
     def test_check_reports_a_working_connection(self):
         code, out, err = self.run_once("--project", "my-project", "--check")
