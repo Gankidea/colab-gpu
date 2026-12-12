@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Fork changes include verified installation and recovery, dual MCP onboarding, transfer integrity, job ownership checks and offline first-run tests.
+
+## Upstream baseline
+
 - Initial `colab-gpu` Agent Skill, in `skills/colab-gpu`: `SKILL.md`, `REFERENCE.md` and four scripts in `scripts`.
 - Seven steps for renting and using one Colab GPU from an agent on the person's own machine: consent, getting the best GPU available, staging the job, proving the GPU does the work, detached jobs, bringing work home, and finishing.
 - `colab_files.py`: upload, download and sync outside the chat. Downloads continue after a dropped connection within one run, uploads go in pieces and are checked against the size the service reports, and an expired runtime token gives exit code 3.

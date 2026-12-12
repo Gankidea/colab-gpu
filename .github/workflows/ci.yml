@@ -14,19 +14,20 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.12", "3.14"]
+        include:
+          - os: ubuntu-22.04
+            python: "3.9"
+    env:
+      NO_PROXY: localhost,127.0.0.1
+      PYTHONUTF8: "1"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - name: Validate skill structure and hygiene
         run: python .github/scripts/check_skill.py
-      - name: Test the file helper
-        run: python tests/test_colab_files.py
-      - name: Test the connection helper
-        run: python tests/test_colab_mcp_bridge.py
-      - name: Test the job script (runs on Linux, skipped elsewhere)
-        run: python tests/test_colab_job.py
-      - name: Test the cross-harness skill installer
-        run: python tests/test_install_skill.py
+      - name: Run offline suite
+        run: python -B -m unittest discover -s tests -v

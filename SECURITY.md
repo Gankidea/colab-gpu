@@ -1,6 +1,6 @@
 # Security
 
-`colab-gpu` is a plain-text Agent Skill and five standard-library Python scripts. It has no server and no telemetry.
+`colab-gpu` is a plain-text Agent Skill and four standard-library helpers and an optional renderer with extra dependencies. It has no server and no telemetry.
 
 ## What it touches
 
@@ -9,7 +9,7 @@
 - **A runtime token.** The Colab MCP tools `create_runtime`, `get_runtime` and `list_runtimes` each return an address and a token for a runtime. The token lasts about an hour, and anyone who holds it can reach that runtime, including its files, until it expires. Google puts it in those results, so it reaches your agent's conversation, and the connection helper passes it on as Google sent it. The skill has the agent keep it out of its notes. Leave such results, and transcripts that hold them, out of anything you share while a runtime is alive. On POSIX, `colab_files.py --from` warns if the saved token JSON is readable by group/others (`chmod 600` recommended).
 - **`skills/colab-gpu/scripts/colab_files.py`** fetches that token itself when it is given a runtime's name, using the same sign-in, so the agent never has to copy one or save one to a file. It sends the token to the runtime's address and nowhere else, refuses redirects to any other address, accepts plain `http` only for loopback test addresses, enforces symlink and path containment inside the target directory during `sync`, scrubs proxy tokens from error messages, and avoids passing tokens on the command line.
 - **`skills/colab-gpu/scripts/colab_job.py`** validates job names to stay a single relative child under `--jobs` (blocking path traversal), validates `--env NAME=VALUE` inputs, and uses atomic directory creation (`mkdir(exist_ok=False)`) so duplicate/concurrent starts cannot overwrite a running job.
-- **`skills/colab-gpu/scripts/install_skill.py`** links or copies `skills/colab-gpu` into user-specified harness skill folders and refuses to delete the source directory during `--uninstall` or `--force` replacement.
+- **`skills/colab-gpu/scripts/install_skill.py`** links or copies `skills/colab-gpu` into user-specified harness skill folders and checks source, target and file inventory before removing copies. Backups may hold private files. Protect them and inspect [recovery instructions](docs/operations.md). Use only trusted local directories and trusted runtime metadata. Job commands and logs are stored in plain text. Keep secrets out of command lines, logs and notes.
 
 Code that your agent runs on the runtime runs on a rented machine that is wiped when the runtime ends. Keep secrets, credentials and personal data off it, as you would with any machine you do not own.
 

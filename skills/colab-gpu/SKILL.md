@@ -14,6 +14,8 @@ Keep a **notes file**, `colab-notes.md` in the project folder, from the first ca
 
 ## 0. Choose mode and verify harness
 
+Verify authorization before accessing accounts, notebooks or resources. Confirm the specific target and total budget. For browser mode, stop on ambiguous tabs, verify the profile and notebook again after reconnecting, and inspect cell IDs and outputs before any replay. Only mount Drive with explicit permission.
+
 Inspect which Colab MCP tools your current harness exposes before doing anything else:
 
 - **Hosted Runtime Mode** (`list_runtimes`, `list_runtime_specs`, `create_runtime`, `execute_code` available): follow Steps 1 through 7.
@@ -34,9 +36,9 @@ Skip this step when the person gave you a runtime to use.
 
 Among the accelerators the person allowed, the order is G4, H100, A100, L4, T4, and within one accelerator the high-memory shape first (for general ML/LLM work where budget matters, T4 is best for quick debugging and L4 for 7B-14B BF16 inference or LoRA before escalating to A100+). Make one `create_runtime` call at a time, each with a new UUID as its `requestId`, and write the request in your notes before you send it (`REFERENCE.md`, "Calls").
 
-Capacity changes by the minute. `FAILED_PRECONDITION` ("Precondition check failed") means that one is refused right now: go on to the next. Go round the accelerators above L4 for the time the person agreed, counted from your first request, then take the best of what is left. When they named no time, let the job decide: ten minutes for a run that will take hours, none for a job of minutes, because a hunt should cost less than the stronger GPU saves. A refusal usually means that no machine is free at that moment, and one can be free a minute later (`REFERENCE.md`, "Accelerators"). When every one is refused, tell the person, and say that it can also mean no compute units left or too many runtimes. Then go round the whole list every ten minutes, for an hour unless they say otherwise.
+Capacity changes by the minute. `FAILED_PRECONDITION` ("Precondition check failed") means that one is refused right now: go on to the next. Go round the accelerators above L4 for the time the person agreed, counted from your first request, then take the best of what is left. When they named no time, let the job decide: ten minutes for a run that will take hours, none for a job of minutes, because a hunt should cost less than the stronger GPU saves. A refusal usually means that no machine is free at that moment, and one can be free a minute later (`REFERENCE.md`, "Accelerators"). When every one is refused, tell the person, and say that it can also mean no compute units left or too many runtimes. Then go round the whole list every ten minutes, only within the approved time, budget and attempt count. Stop if any limit is unclear.
 
-If a call times out or its reply is lost, repeat it unchanged, with the same `requestId`: that waits for the runtime already being made. When ten minutes of that bring no answer, call `list_runtimes` and tell the person what you see. Hold one GPU at a time. The time the runtime may run counts from when it is granted.
+If a call times out or its reply is lost, check `list_runtimes` first. If safe, retry once with the same `requestId`: that waits for the runtime already being made. When ten minutes of that bring no answer, call `list_runtimes` and tell the person what you see. Hold one GPU at a time. The time the runtime may run counts from when it is granted.
 
 Done when `list_runtimes` shows the runtime you created and your notes name it.
 
@@ -69,7 +71,7 @@ Calls are also rate-limited: hosted Colab answered seven `execute_code` calls a 
 
 Run jobs with `colab_job.py` on the runtime: one short call starts a job and returns at once, and one short call reads its state and the end of its log (`REFERENCE.md`, "Jobs"). Starting a job that already exists only reports it, so a repeated start is harmless. A reply can be lost after its code has run, so write setup steps to be idempotent too.
 
-In hosted mode, every call you send on purpose gets a new UUID as its `executionId`, a repeated check included. Only the retry of a call that was cut off or lost reuses its id: wait a few seconds and send it unchanged.
+In hosted mode, every call you send on purpose gets a new UUID as its `executionId`, a repeated check included. Only the retry of a call that was cut off or lost reuses its id: check job status and output first. Retry once only if safe. Never replay an uncertain write.
 
 Make long outputs resumable: write output files or checkpoints under a temporary name (such as `f00010.tmp.png` or `ckpt.tmp.pt`) and atomically rename when complete; skip completed work on resume; give each run version its own folder. `colab_files.py sync` leaves `.tmp`, `.part`, and `.tmp.` files on the runtime.
 
@@ -89,7 +91,7 @@ Done when everything needed to finish without this runtime is safely stored off 
 
 Do this step however the job ended: finished, failed or called off. Do each part of it even when an earlier part failed, and say what failed.
 
-Stop your jobs and sync what they finished. Verify delivered files on this machine: check counts, SHA-256 checksums, or full media decode when producing video. Close your sessions with `delete_session`, and delete any temporary file holding a token.
+Stop your jobs and sync what they finished. Verify delivered files on this machine: check counts, SHA-256 checksums, or full media decode when producing video. In hosted mode close your own sessions with `delete_session`, and delete any temporary file holding a token.
 
 Delete the runtime when you created it and the person agreed to that, in step 1 or now, because deletion cannot be undone (in browser mode, ask the person to disconnect and delete the runtime if you cannot do it via UI/MCP). One case is different: when finished work is still only on the runtime and you cannot bring it home, keep the runtime and tell the person at once what is stuck on it. Their limit still comes first: keep it no longer than the longest run they allowed in step 1, then delete it and say what was lost. Finally call `list_runtimes` (in hosted mode) and tell the person what is still running: its name, what is still on it, that it is spending, and when it will end.
 

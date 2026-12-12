@@ -15,12 +15,10 @@ Run these from the repository root:
 
 ```bash
 python .github/scripts/check_skill.py
-python tests/test_colab_files.py
-python tests/test_colab_mcp_bridge.py
-python tests/test_colab_job.py
+python -B -m unittest discover -s tests -v
 ```
 
-The last one tests the script that runs on the Colab runtime. It needs Linux and is skipped elsewhere.
+Process group tests require Linux. Other platforms still exercise validation and offline workflows.
 
 CI runs them on Linux, macOS and Windows for pull requests and for pushes to `main`. A change to a script needs a test that fails without it.
 

@@ -1,6 +1,8 @@
 # Connecting your agent to Colab
 
-There are two official ways to connect an AI agent harness to Google Colab:
+See the [installation and recovery guide](operations.md) first. Merge only the selected entry into existing configuration. Do not replace credentials or unrelated servers.
+
+There are two ways to connect an AI agent harness to Google Colab:
 
 1. **Route A — Hosted Colab MCP (`colab_mcp_bridge.py`)**: talks directly to `https://colaboratory.googleapis.com/mcp` using a `gcloud` sign-in and a Google Cloud project. Supports full headless runtime creation, deletion, and direct file transfer via `colab_files.py`.
 2. **Route B — Browser Notebook MCP (`googlecolab/colab-mcp`)**: bridges your local agent to a Colab tab open in Chrome or Edge using `uvx`. Requires no Google Cloud project or `gcloud` CLI.
@@ -42,8 +44,8 @@ There are two official ways to connect an AI agent harness to Google Colab:
              args:
                - git+https://github.com/googlecolab/colab-mcp
      ```
-3. Sign into the intended Google account in Chrome or Edge (disable AdBlock / strict tracking prevention for `colab.research.google.com` and ensure your proxy tunnels WebSockets so runtime connection does not hang).
-4. Reload your agent client. Calling `open_colab_browser_connection` opens a bridged notebook tab and unlocks `get_cells`, `add_code_cell`, `update_cell`, and `run_code_cell`. Keep one active notebook tab and switch GPU/CPU in place.
+3. The [external server](https://github.com/googlecolab/colab-mcp) requires a local client supporting notifications/tools/list_changed. Sign into the intended Google account in Chrome or Edge and verify WebSocket access within your network policy.
+4. Reload your agent client. Confirm the account and permission for a fresh test notebook. If already connected, verify the target before reading or changing cells. Otherwise calling `open_colab_browser_connection` opens a bridged notebook tab and unlocks `get_cells`, `add_code_cell`, `update_cell`, and `run_code_cell`. Keep one active notebook tab and switch GPU/CPU in place.
 
 ---
 
@@ -57,7 +59,7 @@ It is one file of standard-library Python. It stores nothing: the sign-in is mad
 
 ## What you need
 
-- **Python 3.7 or newer.**
+- **Python 3.9 or newer.**
 - **The Google Cloud CLI**, `gcloud`: [install it](https://cloud.google.com/sdk/docs/install).
 - **A Google Cloud project** of yours with the Colab API switched on. `YOUR_PROJECT_ID` below is the project's id, which the [Google Cloud console](https://console.cloud.google.com/) shows in its project picker. If you have no project, make one there: Google's guide is [Creating and managing projects](https://cloud.google.com/resource-manager/docs/creating-managing-projects). Then sign the `gcloud` tool in and switch the API on:
 
@@ -96,7 +98,7 @@ python scripts/colab_mcp_bridge.py --check
 On macOS and Linux the command is usually `python3`. A working connection prints a line like this, and creates and costs nothing:
 
 ```text
-CONNECTED: 10 tools, 7 GPU options listed for this account.
+CONNECTED: 10 tools, 7 GPU options listed for this account. 4 marked eligible; no runtime allocated by this check.
 ```
 
 | It prints | What to do |
@@ -106,6 +108,16 @@ CONNECTED: 10 tools, 7 GPU options listed for this account.
 | `name your Google Cloud project` | Run the second command in step 1, or pass `--project YOUR_PROJECT_ID`. |
 | `requires a quota project`, `has not been used in project`, or `Project ... not found` | Use a project of your own, and enable the API in it as shown above. |
 | `has ended or was withdrawn` | Run the sign-in command in step 1 again. |
+
+Counts above are illustrative. Zero eligible GPU rows means no confirmed eligible GPU in the response. Missing list_runtime_specs or an unrecognized response requires checking the endpoint and protocol version.
+
+For Codex use a separate entry with absolute paths.
+
+```toml
+[mcp_servers.colab-hosted]
+command = "/absolute/path/to/python3"
+args = ["/absolute/path/to/colab-gpu/scripts/colab_mcp_bridge.py"]
+```
 
 ## 3. Add it to your agent client
 

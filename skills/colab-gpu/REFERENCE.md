@@ -34,12 +34,12 @@ A different official server, `github.com/googlecolab/colab-mcp`, connects an age
 - **Connection hangs & 3-minute timeouts**: if `run_code_cell` times out after 3 minutes or Colab stays stuck on `"Connecting..."`, check in order:
   1. AdBlock / uBlock / strict browser Tracking Prevention blocking `*.googleusercontent.com` third-party cookies or sandbox traffic;
   2. Proxy/VPN rules failing to tunnel WebSockets (`wss://`);
-  3. Excess concurrent Colab sessions (close spare tabs and terminate leftovers in **Runtime -> Manage sessions**).
-- **Single-notebook & quota discipline**: keep **one** primary Colab notebook per workflow and switch hardware in place (CPU for setup/debug -> T4 for standard runs -> L4/A100 for larger models) instead of maintaining separate per-GPU notebooks. Persist code, checkpoints, and outputs to Google Drive (`from google.colab import drive; drive.mount('/content/drive')`), keep each `run_code_cell` under ~60s by launching long jobs detached via `colab_job.py`, and disconnect/delete the runtime when done.
+  3. Excess concurrent Colab sessions (review only sessions you own in **Runtime -> Manage sessions**).
+- **Single-notebook & quota discipline**: keep **one** primary Colab notebook per workflow and switch hardware in place (CPU for setup/debug -> T4 for standard runs -> L4/A100 for larger models) instead of maintaining separate per-GPU notebooks. Only with explicit permission, persist code, checkpoints, and outputs to Google Drive (`from google.colab import drive; drive.mount('/content/drive')`), keep each `run_code_cell` under ~60s by launching long jobs detached via `colab_job.py`, and disconnect/delete the runtime when done.
 
 ## Harness setup
 
-Use `scripts/install_skill.py` (Python 3.7+, standard library only) to install `colab-gpu` globally across agent harnesses on this machine:
+Use `scripts/install_skill.py` (Python 3.9+, standard library only) to install `colab-gpu` globally across agent harnesses on this machine:
 
 ```bash
 python3 <skill>/scripts/install_skill.py --targets auto
@@ -50,7 +50,7 @@ Supported `--targets` values: `agents` (`~/.agents/skills`), `gemini` (`~/.gemin
 
 Choose one MCP backend (or keep both configured under distinct names):
 
-- **Route A — Browser Notebook MCP (`googlecolab/colab-mcp`)**: zero GCP project setup; works with free or Pro Colab signed into a Chromium browser.
+- **Route B — Browser Notebook MCP (`googlecolab/colab-mcp`)**: zero GCP project setup; works with free or Pro Colab signed into a Chromium browser.
   - Claude Code (`~/.claude.json`), WorkBuddy (`~/.workbuddy/mcp.json`), and Antigravity (`~/.gemini/config/mcp_config.json`):
     ```json
     {
@@ -83,7 +83,7 @@ Choose one MCP backend (or keep both configured under distinct names):
             args:
               - git+https://github.com/googlecolab/colab-mcp
     ```
-- **Route B — Hosted Runtime MCP (`colab_mcp_bridge.py`)**: full headless lifecycle (`create_runtime`, `execute_code`, `colab_files.py`), requires `gcloud` ADC login and a Google Cloud project with `colaboratory.googleapis.com` enabled ([docs/connect.md](../../docs/connect.md)). Use the full `python3` / `python` path in GUI client configs.
+- **Route A — Hosted Runtime MCP (`colab_mcp_bridge.py`)**: full headless lifecycle (`create_runtime`, `execute_code`, `colab_files.py`), requires `gcloud` ADC login and a Google Cloud project with `colaboratory.googleapis.com` enabled ([docs/connect.md](../../docs/connect.md)). Use the full `python3` / `python` path in GUI client configs.
 
 ## Accelerators
 
@@ -115,9 +115,9 @@ Choose one MCP backend (or keep both configured under distinct names):
 |---|---|---|
 | `FAILED_PRECONDITION`, "Precondition check failed." on `create_runtime` | No capacity for that spec now, the usage quota is used up, or too many runtimes are active (Google's text) | Try the next spec. When every spec is refused, tell the person. |
 | `RESOURCE_EXHAUSTED`, HTTP 429, "Quota exceeded for quota metric 'Execute Code requests'" or "'Create Runtime requests'" | A limit on calls per minute for each user. Nothing was created and no code ran (Google's text). Observed 4 Dec 2026: seven `execute_code` calls were answered in each minute, and the eighth was refused until that minute was over. Four `create_runtime` requests within ten seconds brought the same refusal | Wait until the minute is over, 60 seconds at most, and repeat the call. Spend `execute_code` calls with care: several shell lines in one call, and a job checked no more than three times a minute |
-| `DEADLINE_EXCEEDED` on `create_runtime` | The runtime is still being created | Repeat the call unchanged to wait for it |
+| `DEADLINE_EXCEEDED` on `create_runtime` | The runtime is still being created | Check list_runtimes first. Only retry the identical request ID within the approved limit |
 | `DEADLINE_EXCEEDED` on `execute_code` | The service's 600-second cutoff. The code is still running and keeps its session busy (Google's text) | Repeat the call unchanged to reattach, or read the job's log from another session |
-| `UNAVAILABLE`, "The service is currently unavailable." | The call may or may not have started. Observed 4 Dec 2026: an immediate repeat failed too, and a repeat after five seconds worked | Wait five seconds and repeat the call unchanged |
+| `UNAVAILABLE`, "The service is currently unavailable." | The call may or may not have started. Observed 4 Dec 2026: an immediate repeat failed too, and a repeat after five seconds worked | Check effects before retrying. Never replay an uncertain write |
 | Your client reports a timeout of its own | The client's limit for one tool call, which can be far below 600 seconds. Observed 4 Dec 2026: a client gave up after three minutes, and every Colab call after that failed for the rest of the session | Keep calls under a minute. When the Colab tools are gone, tell the person the runtime's name and that it is spending; a new session can carry on from the notes |
 | `ABORTED` on `execute_code` | The kernel died or restarted, often from running out of memory. The session's variables are gone (Google's text) | Find the cause, then check each job's state before starting anything |
 | `NOT_FOUND` | The runtime does not exist or has stopped | Confirm with `list_runtimes`, then `SKILL.md` step 6 |
@@ -187,6 +187,7 @@ sh("python colab_job.py stop render_v1")
 
 - `start` returns at once and prints the job's state. A job that already exists is not started again, so a repeated or replayed `start` is harmless. To run something again, give it a new name. A new version of a shot is a new job.
 - `status` with a name prints the state and the end of the log. Without a name it lists every job. Between checks, wait: twenty seconds for a short job, minutes for a long render. A short wait can go inside the call that checks, as `import time; time.sleep(20)` before the `sh` line, which works in any client. Keep it to half a minute, because every call has to stay under a minute.
+- If stop cannot verify the job marker in the live process group it refuses to signal it. Check older jobs manually.
 - The states: "running", "ended with exit code 0" (it finished), "ended with" any other code (it failed: read the log), "stopped without an exit code" (it was killed, or the machine restarted), "start did not complete".
 - A command of several words runs as it stands. Put a command in one pair of quotes when it needs the shell, for `&&`, `|` or `>`.
 - `--nvidia-gl` makes OpenGL in the job draw on the GPU. `--env NAME=VALUE` adds a variable.
@@ -196,7 +197,7 @@ sh("python colab_job.py stop render_v1")
 
 ## Files
 
-`scripts/colab_files.py` moves files between this machine and the runtime. Run it with this machine's Python, 3.7 or newer, from the project folder, so that a local path such as `./out` lands in the project. `<skill>` below stands for this skill's folder. `--help` lists the commands, and so does the top of the file.
+`scripts/colab_files.py` moves files between this machine and the runtime. Run it with this machine's Python, 3.9 or newer, from the project folder, so that a local path such as `./out` lands in the project. `<skill>` below stands for this skill's folder. `--help` lists the commands, and so does the top of the file.
 
 ```
 python <skill>/scripts/colab_files.py --runtime runtimes/r-... put  render.py content/film/render.py
@@ -206,6 +207,7 @@ python <skill>/scripts/colab_files.py --runtime runtimes/r-... sync content/film
 - With `--runtime` the script fetches the runtime's address and token itself, using the Google sign-in that `colab_mcp_bridge.py` uses, and replaces a token that expires. You never copy a token and there is no file to delete.
 - Where this machine has no such sign-in, the script says so. Then call `get_runtime`, save its result to a file in a temporary folder outside the project, pass it with `--from` in place of `--runtime`, and delete the file when you finish. That token lasts about an hour: exit code 3 means it expired, so call `get_runtime` again, save the new result and run the same command.
 - `sync` copies the files of a folder and of every folder under it, and can be run again after any interruption. It skips a file that is already here with the same size and a modification time within two seconds, or the same size alone when the runtime gives no time. It leaves unfinished work on the runtime: names that end in `.tmp` or `.part` or contain `.tmp.`.
+- Metadata matches do not prove content equality. Use `sync --force` to refetch. Range recovery is within one process. A new run restarts incomplete files. An inconclusive token probe exits 1 and leaves work pending.
 - For a folder of source or assets, zip it here, upload the one file and unzip it on the runtime.
 - For a file that must be exact, such as the delivered film, compare a SHA-256 made on the runtime with one made here.
 - A runtime can be on another continent. 106 MB came home from asia-southeast1 in 95 seconds and 110 MB from us-west1 in 13 (observed 4 Dec 2026, from the west coast of the United States). Small files are slow out of proportion from far away, because every request costs a second or two: a 6 KB upload took 12 to 57 seconds and a folder of 14 small files 86 seconds, while 214 MB of frames came home in 135 (observed 4 Dec 2026, asia-southeast1). `sync` prints nothing until it has finished, so count the files that have arrived if you need to see it move.
