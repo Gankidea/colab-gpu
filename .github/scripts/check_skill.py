@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -102,6 +103,9 @@ def check_files(errors: list[str]) -> None:
             continue
         raw = path.read_bytes()
         rel = path.relative_to(ROOT)
+        if rel.parts[0] == ".omx" and (ROOT / ".git").exists():
+            if subprocess.run(["git", "check-ignore", "-q", "--", str(rel)], cwd=ROOT).returncode == 0:
+                continue
         if b"\r\n" in raw:
             errors.append(f"CRLF line endings found in {rel}")
         text = raw.decode("utf-8")
