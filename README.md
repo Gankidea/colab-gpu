@@ -10,10 +10,10 @@
 
 本仓库 Fork 自 [JamesDimachkie/colab-gpu](https://github.com/JamesDimachkie/colab-gpu)（基准提交 `4e8e234`）。默认分支与扩展开发分支的交付内容不同，请按需获取：
 
-| 分支 | 状态 | 包含内容 | 适用场景 |
-| --- | --- | --- | --- |
-| [`main`](https://github.com/Gankidea/colab-gpu/tree/main)（默认） | 已发布（上游基线） | 托管 MCP 桥接、文件传输、Linux 后台作业、烟雾渲染与 82 项基础测试；不含安装器、浏览器路线与离线走查 | 直接沿用上游基线，或手动复制 `skills/colab-gpu` 使用托管 Colab MCP |
-| [`codex/local-colab`][branch] | 开发分支（Fork 扩展） | 在上游基线上新增多客户端安装与回滚、双 MCP 接入文档、令牌过期与并发通知加固，以及 136 项离线测试 | 需要多客户端共享安装、双 MCP 路线指引或离线全流程验证 |
+| 分支与状态 | 包含内容 | 适用场景 |
+| --- | --- | --- |
+| [`main`](https://github.com/Gankidea/colab-gpu/tree/main)<br>默认分支（上游基线） | 托管 MCP 桥接、文件传输、Linux 后台作业、烟雾渲染与 82 项基础测试；不含安装器、浏览器路线与离线走查 | 直接沿用上游基线，或手动复制 `skills/colab-gpu` 使用托管 Colab MCP |
+| [`codex/local-colab`][branch]<br>开发分支（Fork 扩展） | 在上游基线上新增多客户端安装与回滚、双 MCP 接入文档、令牌过期与并发通知加固，以及 136 项离线测试 | 需要多客户端共享安装、双 MCP 路线指引或离线全流程验证 |
 
 > 早期开发分支 [`feat/hardening-dual-mcp-cross-harness`](https://github.com/Gankidea/colab-gpu/tree/feat/hardening-dual-mcp-cross-harness) 的改动已全部合入 [`codex/local-colab`][branch]，后者在其上补充了恢复加固与回归测试。
 
@@ -79,10 +79,10 @@ python3 -B skills/colab-gpu/scripts/install_skill.py --targets codex,claude --do
 
 根据任务形态选择 MCP 接入路线：
 
-| 路线 | 对应实现 | 所在分支 | 前置准备 | 适用场景与主要边界 |
-| --- | --- | --- | --- | --- |
-| 托管 Colab MCP | 仓库内 [`colab_mcp_bridge.py`](skills/colab-gpu/scripts/colab_mcp_bridge.py) | `main` 与 `codex/local-colab` | `gcloud` 应用默认凭据、已启用 `colaboratory.googleapis.com` 的 GCP 项目、Colab 额度 | 适合批量传文件与后台长任务。重跑 `gcloud auth application-default login` 会覆盖已有 ADC 凭据，执行前请先核对 |
-| 浏览器 Notebook MCP | 外部 [`googlecolab/colab-mcp`](https://github.com/googlecolab/colab-mcp) | 指南位于 [`codex/local-colab`][connect] | `uvx`、已登录目标账号的 Chrome/Edge、支持 `notifications/tools/list_changed` 的客户端 | 适合在浏览器标签页内交互调试。若只看到连接入口，需确认动态解锁了 `get_cells`/`run_code_cell`，避免重复打开标签页 |
+| 路线与分支 | 前置准备 | 适用场景与主要边界 |
+| --- | --- | --- |
+| **托管 Colab MCP**<br>[`colab_mcp_bridge.py`](skills/colab-gpu/scripts/colab_mcp_bridge.py)<br>`main` 与 `codex/local-colab` | `gcloud` 应用默认凭据、启用 Colab API 的 GCP 项目、可用额度 | 适合批量传文件与后台长任务。重新执行 `gcloud` ADC 登录会覆盖本机已有默认凭据，操作前请先核对 |
+| **浏览器 Notebook MCP**<br>[`googlecolab/colab-mcp`](https://github.com/googlecolab/colab-mcp)<br>指南见 [`codex/local-colab`][connect] | `uvx`、已登录目标账号的 Chrome/Edge、支持动态工具列表刷新的客户端 | 适合在浏览器标签页内交互调试。若只看到连接入口，需确认已解锁 `get_cells` 与 `run_code_cell`，避免重复开页 |
 
 检查托管桥接连通性（该命令不创建实例，也不消耗算力额度）：
 
